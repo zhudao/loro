@@ -2018,6 +2018,9 @@ impl LoroDoc {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
         }
+        // The checkouts a step may do mark the document detached; afterwards it
+        // is where it was (attached, or detached with detached editing).
+        let was_detached = self.is_detached();
 
         let (options, mut txn) = self.implicit_commit_then_stop();
         // Undo checks out earlier versions, which `checkout` refuses while a manual
@@ -2031,6 +2034,13 @@ impl LoroDoc {
             self.renew_txn_if_auto_commit(options);
             return Err(LoroError::UndoInvalidIdSpan(id_span.id_last()));
         }
+        // The ops this step may revert (context/undo-log.md, "Which ops an
+        // undo may revert").
+        let Some(step) = crate::undo::provenance::StepOps::new(&self.oplog().lock(), id_span)
+        else {
+            self.renew_txn_if_auto_commit(options);
+            return Err(LoroError::UndoInvalidIdSpan(id_span.id_last()));
+        };
 
         let (was_recording, latest_frontiers) = {
             let mut state = self.state.lock();
@@ -2046,6 +2056,12 @@ impl LoroDoc {
         let mut recorded = inverse
             .and_then(|inv| inv.seal())
             .filter(|inv| spans.len() == 1 && inv.span == spans[0].0 && inv.deps == spans[0].1);
+        // A recorded inverse that does not fit the current state (see
+        // `undo::tree_revive`) is not used.
+        let recorded_full = recorded.as_ref().and_then(|inv| inv.full_diff(self));
+        if recorded_full.is_none() {
+            recorded = None;
+        }
         // Every movable-list op of a recorded span is recorded, so its records
         // name the elements `scopes` would find by reading history.
         let scopes = match &recorded {
@@ -2071,6 +2087,12 @@ impl LoroDoc {
         };
         let inverse_lists = std::cell::RefCell::new(Vec::new());
         let revived_lists = std::cell::RefCell::new(Default::default());
+        // Per tree node a checked-out inverse puts back: the op that placed it
+        // at the deps of the oldest span that touches it (with that span's
+        // index). A recorded inverse has it in its marks.
+        let placed_at_deps: std::cell::RefCell<
+            FxHashMap<(ContainerID, loro_common::TreeID), (usize, loro_common::IdLp)>,
+        > = Default::default();
         if verify {
             // What production takes from the records must be what history says
             // (a shallow root trimming the deleted elements' history aside).
@@ -2079,12 +2101,25 @@ impl LoroDoc {
             });
         }
         let recorded = recorded.as_ref();
-        let recorded_diff = std::cell::RefCell::new(recorded.map(|inv| inv.full_diff(self)));
+        // Only read while `recorded` is set.
+        let recorded_diff = std::cell::RefCell::new(recorded_full);
+        // With `verify`: the recorded inverse in the form the checkout reports
+        // it, built while the document is at the step's last op. `None` also
+        // when other peers changed what the step brings back, which the
+        // checkout does not see: there is nothing to compare then.
+        let checkout_form = std::cell::RefCell::new(None);
         let recorded_used = std::cell::Cell::new(false);
         let checked_out = std::cell::Cell::new(false);
         let checkout_calc_diff = |from: &Frontiers, to: &Frontiers| {
             checked_out.set(true);
             self._checkout_without_emitting(from, false, false).unwrap();
+            if let (true, Some(inv), Some(full)) =
+                (verify, recorded, recorded_diff.borrow().as_ref())
+            {
+                if *from == Frontiers::from_id(inv.span.id_last()) && *to == inv.deps {
+                    *checkout_form.borrow_mut() = inv.checkout_form(self, full);
+                }
+            }
             let inverse_index = spans
                 .iter()
                 .position(|(span, deps)| Frontiers::from_id(span.id_last()) == *from && deps == to);
@@ -2128,6 +2163,7 @@ impl LoroDoc {
                         before,
                         after,
                         before_frontiers: to.clone(),
+                        losing_moves: Default::default(),
                     });
             }
             let mut state = self.state.lock();
@@ -2136,6 +2172,38 @@ impl LoroDoc {
             state.stop_and_clear_recording();
             // Applied to this doc, which kept the state of re-activated mergeable children.
             let diff = DiffBatch::from_changes(e);
+            if let Some(i) = inverse_index {
+                // The state is at the span's deps: who placed the nodes there.
+                let mut placed = placed_at_deps.borrow_mut();
+                for (cid, d) in diff.cid_to_events.iter() {
+                    let crate::event::Diff::Tree(items) = d else {
+                        continue;
+                    };
+                    let Some(idx) = self.arena.id_to_idx(cid) else {
+                        continue;
+                    };
+                    let Some(tree) = state.container_state_mut(idx).as_tree_state() else {
+                        continue;
+                    };
+                    // A node's last item says what it is at the deps: only
+                    // a node that is there has a place to go back to.
+                    let mut seen = FxHashSet::default();
+                    for item in items.iter().rev() {
+                        if !seen.insert(item.target)
+                            || matches!(item.action, crate::delta::TreeExternalDiff::Delete { .. })
+                        {
+                            continue;
+                        }
+                        let Some(by) = tree.get_last_move_idlp(&item.target) else {
+                            continue;
+                        };
+                        let entry = placed.entry((cid.clone(), item.target)).or_insert((i, by));
+                        if i < entry.0 {
+                            *entry = (i, by);
+                        }
+                    }
+                }
+            }
             drop(state);
             if let Some(i) = inverse_index {
                 crate::undo::movable_list::capture_revivals(
@@ -2149,17 +2217,21 @@ impl LoroDoc {
         };
         let calc_diff = |from: &Frontiers, to: &Frontiers| {
             if let Some(inv) = recorded {
-                if *from == Frontiers::from_id(inv.span.id_last()) && *to == inv.deps {
-                    if let Some(diff) = recorded_diff.borrow_mut().take() {
-                        if verify {
-                            let from_checkout = checkout_calc_diff(from, to);
-                            crate::undo::assert_same_undo_diff(&from_checkout, &diff);
+                if *from == Frontiers::from_id(inv.span.id_last())
+                    && *to == inv.deps
+                    && recorded_diff.borrow().is_some()
+                {
+                    if verify {
+                        let from_checkout = checkout_calc_diff(from, to);
+                        if let Some(recorded) = checkout_form.borrow_mut().take() {
+                            crate::undo::assert_same_undo_diff(&from_checkout, &recorded);
                         }
-                        #[cfg(test)]
-                        crate::undo::RECORDED_INVERSES_USED.with(|n| n.set(n.get() + 1));
-                        recorded_used.set(true);
-                        return diff;
                     }
+                    let diff = recorded_diff.borrow_mut().take().unwrap();
+                    #[cfg(test)]
+                    crate::undo::RECORDED_INVERSES_USED.with(|n| n.set(n.get() + 1));
+                    recorded_used.set(true);
+                    return diff;
                 }
             }
             checkout_calc_diff(from, to)
@@ -2167,6 +2239,12 @@ impl LoroDoc {
         // `before_diff` rebases the undo manager's other steps over this one,
         // so it only runs once the step is accepted
         let mut last_event_a = None;
+        // The containers earlier steps recreated, as this step follows them:
+        // only while the original is dead (`undo::remap`). The stored remap
+        // is written when the step succeeds.
+        let mut view = crate::undo::remap::ContainerView::new(container_remap, id_span);
+        // The containers of the inverse that the step follows to a copy.
+        let mut followed_copies = Vec::new();
         let mut diff = crate::undo::undo(
             spans.clone(),
             match post_transform_base {
@@ -2174,20 +2252,48 @@ impl LoroDoc {
                 None => Either::Left(&latest_frontiers),
             },
             calc_diff,
-            &mut |d| last_event_a = Some(d.clone()),
+            &mut |inverse, later| {
+                last_event_a = Some(inverse.clone());
+                if view.follows_nothing() {
+                    return None;
+                }
+                // Which copies the step follows is read from the latest
+                // state, and decided before the inverse is rebased: it is
+                // rebased over what happened to the containers it writes.
+                if checked_out.replace(false) {
+                    self._checkout_without_emitting(&latest_frontiers, false, false)
+                        .unwrap();
+                    self.set_detached(was_detached);
+                }
+                view.cover_diff(self, inverse);
+                followed_copies = view.followed(inverse);
+                crate::undo::remap::ContainerView::later_as_the_step_meets_it(
+                    &followed_copies,
+                    later?,
+                )
+            },
         );
 
         if checked_out.get() {
             self._checkout_without_emitting(&latest_frontiers, false, false)?;
-            self.set_detached(false);
+            self.set_detached(was_detached);
         }
+        view.cover_diff(self, &diff);
         let mut inverse_lists = inverse_lists.take();
+        let revived_lists = revived_lists.take();
+        crate::undo::movable_list::cover_remaps(self, &mut view, &inverse_lists, &revived_lists);
         if let Some(inv) = recorded.filter(|_| recorded_used.get()) {
             let mut from_records: Vec<_> = inv
                 .movable
                 .iter()
                 .map(|r| r.to_inverse(&inv.deps))
                 .collect();
+            crate::undo::movable_list::cover_remaps(
+                self,
+                &mut view,
+                &from_records,
+                &Default::default(),
+            );
             if verify && !from_records.is_empty() {
                 // `inverse_lists` holds what the checkout captured.
                 for lists in [&mut inverse_lists, &mut from_records] {
@@ -2197,7 +2303,8 @@ impl LoroDoc {
                         &latest_frontiers,
                         &all_scopes,
                         element_remap,
-                        container_remap,
+                        &view.map,
+                        &step,
                     )?;
                 }
                 crate::undo::movable_list::assert_same_inverses(
@@ -2214,24 +2321,72 @@ impl LoroDoc {
             &latest_frontiers,
             &all_scopes,
             element_remap,
-            container_remap,
+            &view.map,
+            &step,
         )?;
-        let mut movable_plans = crate::undo::movable_list::prepare(
-            self,
-            &mut diff,
-            inverse_lists,
-            revived_lists.take(),
-            container_remap,
-            element_remap,
-        );
-        self.order_mergeable_removals(&mut diff, container_remap);
+        // Who placed each tree node the step puts back, at the step's deps.
+        let tree_placed_by = match recorded.filter(|_| recorded_used.get()) {
+            Some(inv) => {
+                let recorded = inv.tree.placements();
+                if verify {
+                    // What the checkout read at the step's deps. It also has
+                    // the nodes below a node that comes back, which the
+                    // recorded inverse does not name.
+                    let from_checkout = placed_at_deps.borrow();
+                    for (node, by) in recorded.iter() {
+                        if let Some((_, at_deps)) = from_checkout.get(node) {
+                            assert_eq!(
+                                by, at_deps,
+                                "the recorded placement of {node:?} differs from the checkout's"
+                            );
+                        }
+                    }
+                }
+                recorded
+            }
+            None => placed_at_deps
+                .take()
+                .into_iter()
+                .map(|(node, (_, by))| (node, by))
+                .collect(),
+        };
+        // The one place the step is held to the collaboration rule: what it
+        // may revert, and what it restores (`undo::ownership`).
+        let (mut decided, mut movable_plans) = {
+            let rule = crate::undo::ownership::Ownership::new(step, element_remap);
+            let decided = crate::undo::ownership::decide(
+                self,
+                &crate::undo::ownership::Step {
+                    rule,
+                    span: id_span,
+                    deps: &spans[0].1,
+                    has_style_ops: !recorded_used.get(),
+                    tree_placed_by: &tree_placed_by,
+                },
+                &mut diff,
+                &mut inverse_lists,
+                &mut view,
+                element_remap,
+            );
+            let movable_plans = crate::undo::movable_list::prepare(
+                self,
+                &mut diff,
+                inverse_lists,
+                revived_lists,
+                &view.map,
+                element_remap,
+                &rule,
+            );
+            (decided, movable_plans)
+        };
+        self.order_mergeable_removals(&mut diff, &view.map);
         // A step that would recreate an unknown container is rejected as a
         // whole, before anything is applied
         let rejected = self
             .check_apply_diff_creates_no_unknown_container(
                 &diff,
                 None,
-                container_remap,
+                &view.map,
                 true,
                 &movable_plans,
             )
@@ -2242,7 +2397,7 @@ impl LoroDoc {
                 changes.compose(&calc_diff(deps, &span.id_last().into()));
             }
             self._checkout_without_emitting(&latest_frontiers, false, false)?;
-            self.set_detached(false);
+            self.set_detached(was_detached);
             *rejected_step = Some(changes);
         }
 
@@ -2252,9 +2407,8 @@ impl LoroDoc {
         // Native identity edits must use the same transaction lock that
         // protected capture/preparation. Releasing it here lets a waiting
         // writer delete elements or anchors before the plan uses them.
-        let remap_before = container_remap.clone();
-        let elements_before = element_remap.clone();
         let mut undo_scope = None;
+        let mut tree_restores = std::mem::take(&mut decided.tree_restores);
         let native_result: LoroResult<()> = (|| {
             if rejected.is_some() {
                 return Ok(());
@@ -2270,6 +2424,9 @@ impl LoroDoc {
                 self.begin_apply_diff_scope_with_txn(transaction)
                     .expect("undo must own its rollback scope"),
             );
+            // Each op the step writes to restore a value is logged with the
+            // op it restores (context/undo-log.md, "Provenance on restore").
+            transaction.record_restores(std::mem::take(&mut tree_restores));
             let ids: Vec<_> = diff
                 .order
                 .iter()
@@ -2280,14 +2437,14 @@ impl LoroDoc {
                 let Some(plan) = movable_plans.remove(&cid) else {
                     continue;
                 };
-                let (id, _) = resolve_container_remap(cid.clone(), container_remap);
+                let (id, _) = resolve_container_remap(cid.clone(), &view.map);
                 let list = self
                     .get_handler(id)
                     .and_then(|h| h.into_movable_list().ok())
                     .ok_or_else(|| {
                         LoroError::NotFoundError("MovableList undo container disappeared".into())
                     })?;
-                plan.apply_with_txn(&list, transaction, container_remap, element_remap)?;
+                plan.apply_with_txn(&list, transaction, &mut view.map, element_remap)?;
                 #[cfg(test)]
                 if RUN_APPLY_DIFF_HOOK_AFTER_NATIVE_PLAN.with(|flag| flag.replace(false)) {
                     after_apply_diff_handler()?;
@@ -2295,17 +2452,22 @@ impl LoroDoc {
                 diff.cid_to_events.remove(&cid);
             }
             diff.order.retain(|id| diff.cid_to_events.contains_key(id));
+            // Text styles the step writes back, one op per restored op
+            // (context/undo-text-styles.md)
+            crate::undo::text_styles::apply_style_marks(self, transaction, &decided.styles)?;
             Ok(())
         })();
         drop(txn);
         self.start_auto_commit();
         let applied = native_result.and_then(|()| {
             if rejected.is_none() {
+                // Recorded inverses and changes-only checkouts both carry what
+                // the step changed, not full states.
+                debug_assert_eq!(diff.mode(), crate::undo::DiffBatchMode::Changes);
                 self.apply_diff_with_movable_undo(
                     diff,
-                    container_remap,
+                    &mut view.map,
                     true,
-                    false,
                     &mut movable_plans,
                     element_remap,
                 )
@@ -2323,13 +2485,40 @@ impl LoroDoc {
         if let Some(e) = rejected {
             return Err(e);
         }
-        if let Err(e) = applied {
-            *container_remap = remap_before;
-            *element_remap = elements_before;
-            return Err(e);
+        // What the step recorded is kept only if it succeeded: the element
+        // ids it recreated, the containers it recreated, and which op each of
+        // its ops restores.
+        let restored = self
+            .txn
+            .lock()
+            .as_mut()
+            .map_or_else(Vec::new, |txn| txn.take_restore_log());
+        element_remap.end_step(applied.is_ok());
+        applied?;
+        let followed = view.into_entries();
+        // The containers this step recreated. The undo manager hands each
+        // copy the changes its stacks recorded for the original.
+        let mut recreated = Vec::new();
+        for (original, copy) in followed.iter() {
+            if container_remap.get(original) != Some(copy) {
+                recreated.push(original.clone());
+                element_remap.note_copy(original.clone(), copy.clone());
+            }
         }
-        if let Some(event_a) = &last_event_a {
-            before_diff(event_a);
+        container_remap.extend(followed);
+        crate::undo::provenance::Provenance::record_log(
+            &mut element_remap.provenance,
+            &mut element_remap.position_provenance,
+            restored,
+        );
+        if let Some(mut event_a) = last_event_a {
+            // The stacks' recorded changes are rebased over the step on the
+            // containers it wrote.
+            crate::undo::remap::ContainerView::onto_copies(&followed_copies, &mut event_a);
+            // For a container the step recreated, the inverse is its whole
+            // content: nothing its earlier recorded changes are rebased over.
+            event_a.remove_containers(&recreated);
+            before_diff(&event_a);
         }
         Ok(CommitWhenDrop {
             doc: self,
@@ -2347,12 +2536,12 @@ impl LoroDoc {
         // TODO: test when the doc is detached but enabled editing
         let f = self.state_frontiers();
         let diff = self.diff_events(&f, target, true)?;
-        // This doc kept the state of the mergeable children the target re-activates, so apply
-        // their actual changes rather than the full states `diff` reports.
+        // This doc kept the state of the mergeable children and of the tree nodes the
+        // target re-activates, so apply their actual changes rather than the full states
+        // `diff` reports.
         self.apply_diff_all_or_nothing(
             DiffBatch::from_changes(diff),
             &mut Default::default(),
-            false,
             false,
         )
     }
@@ -2370,7 +2559,7 @@ impl LoroDoc {
 
     /// With `changes_only`, only [`DiffBatch::from_changes`] of the result is meaningful.
     // Both callers return a `Result`, so a history that cannot be parsed is rejected here.
-    fn diff_events(
+    pub(crate) fn diff_events(
         &self,
         a: &Frontiers,
         b: &Frontiers,
@@ -2400,6 +2589,13 @@ impl LoroDoc {
         }
 
         let (options, txn) = self.implicit_commit_then_stop();
+        // A checkout is refused while a manual transaction is open. Say so
+        // before anything changes.
+        if self.state.lock().is_in_txn() {
+            drop(txn);
+            self.renew_txn_if_auto_commit(options);
+            return Err(LoroError::DuplicatedTransactionError);
+        }
         let was_detached = self.is_detached();
         let old_frontiers = self.state_frontiers();
         let was_recording = {
@@ -2449,8 +2645,7 @@ impl LoroDoc {
     /// before the call, and uncommitted edits made before it are kept. See
     /// `context/apply-diff-atomicity.md`.
     pub fn apply_diff(&self, diff: DiffBatch) -> LoroResult<()> {
-        let align = diff.full_state;
-        self.apply_diff_all_or_nothing(diff, &mut Default::default(), true, align)
+        self.apply_diff_all_or_nothing(diff, &mut Default::default(), true)
     }
 
     /// [`Self::_apply_diff`], rolled back when it fails (loro-dev/loro#1154).
@@ -2460,7 +2655,6 @@ impl LoroDoc {
         diff: DiffBatch,
         container_remap: &mut FxHashMap<ContainerID, ContainerID>,
         skip_unreachable: bool,
-        align_revived_mergeable: bool,
     ) -> LoroResult<()> {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
@@ -2477,12 +2671,7 @@ impl LoroDoc {
         self.touch_access_tick();
         let linear_before = wasm_linear_memory_bytes();
         let scope = self.begin_apply_diff_scope();
-        let mut result = self._apply_diff(
-            diff,
-            container_remap,
-            skip_unreachable,
-            align_revived_mergeable,
-        );
+        let mut result = self._apply_diff(diff, container_remap, skip_unreachable);
         if result.is_ok() {
             let guard = self.txn.lock();
             if let Some(txn) = guard.as_ref() {
@@ -2517,6 +2706,71 @@ impl LoroDoc {
             self.refresh_cached_doc_bytes_unlocked();
         }
         result
+    }
+
+    /// Whether an undo/redo step can be recording what its ops restore: only
+    /// an undo manager keeps that. One atomic load, so batches applied without
+    /// one (`revert_to`) take no lock for it.
+    fn may_record_undo_restores(&self) -> bool {
+        self.active_undo_managers
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+    }
+
+    /// Run `write`, one write of an undo/redo step: the op it emits is
+    /// recorded as restoring `restores` (see `txn::RestoreRecorder`). Does
+    /// nothing more than `write` outside such a step.
+    pub(crate) fn with_undo_restores<R>(
+        &self,
+        restores: crate::txn::Restores,
+        write: impl FnOnce() -> LoroResult<R>,
+    ) -> LoroResult<R> {
+        if !self.may_record_undo_restores() {
+            return write();
+        }
+        let announce = |restores| {
+            if let Some(txn) = self.txn.lock().as_mut() {
+                txn.set_restores(restores);
+            }
+        };
+        announce(Some(restores));
+        let ans = write();
+        announce(None);
+        ans
+    }
+
+    /// [`Self::with_undo_restores`] for a move or creation of `node`, as the
+    /// step's diff names it: the step said up front whose placement it
+    /// restores (`Transaction::record_restores`).
+    pub(crate) fn with_undo_tree_restores<R>(
+        &self,
+        node: loro_common::TreeID,
+        write: impl FnOnce() -> LoroResult<R>,
+    ) -> LoroResult<R> {
+        if !self.may_record_undo_restores() {
+            return write();
+        }
+        let restores = self
+            .txn
+            .lock()
+            .as_ref()
+            .and_then(|txn| txn.tree_restores(node));
+        match restores {
+            Some(restores) => self.with_undo_restores(restores, write),
+            None => write(),
+        }
+    }
+
+    /// Record that ops an undo/redo step already wrote restore earlier ops.
+    pub(crate) fn push_undo_restores(
+        &self,
+        restored: Vec<(loro_common::IdLp, crate::txn::Restores)>,
+    ) {
+        if let Some(txn) = self.txn.lock().as_mut() {
+            for (written, restores) in restored {
+                txn.push_restore(written, restores);
+            }
+        }
     }
 
     /// Undo owns the writer gate and a fresh transaction. Losing its rollback
@@ -2768,23 +3022,28 @@ impl LoroDoc {
     /// Mergeable children instead restore a deterministic parent/key/type marker;
     /// their identity is preserved only when the parent identity is preserved.
     ///
-    /// With `align_revived_mergeable` (a [`DiffBatch::full_state`] batch), a mergeable child the
-    /// batch re-activates carries its full state (no entry means empty), which is aligned with
-    /// whatever hidden state this doc has at its deterministic cid. Otherwise entries are
-    /// increments; revert and undo pass batches of actual changes ([`DiffBatch::from_changes`]).
-    /// See context/mergeable-containers.md.
+    /// What the batch's entries mean for containers that already hold state here is its
+    /// [`DiffBatch::mode`]:
+    ///
+    /// - With [`DiffBatch::full_state`], a mergeable child the batch re-activates carries its
+    ///   full state (no entry means empty), which is aligned with whatever hidden state this
+    ///   doc has at its deterministic cid. See context/mergeable-containers.md.
+    /// - Unless the batch is [`DiffBatch::changes_only`], a tree `Create` comes with the full
+    ///   state of the node's metadata, which is aligned with what a node this doc already has
+    ///   kept. See context/undo-tree-revive.md.
+    /// - Revert and undo pass batches of actual changes ([`DiffBatch::from_changes`], recorded
+    ///   inverses): every entry is an increment, and a tree node they bring back keeps the
+    ///   metadata it has.
     pub(crate) fn _apply_diff(
         &self,
         diff: DiffBatch,
         container_remap: &mut FxHashMap<ContainerID, ContainerID>,
         skip_unreachable: bool,
-        align_revived_mergeable: bool,
     ) -> LoroResult<()> {
         self.apply_diff_with_movable_undo(
             diff,
             container_remap,
             skip_unreachable,
-            align_revived_mergeable,
             &mut Default::default(),
             &mut Default::default(),
         )
@@ -2795,13 +3054,14 @@ impl LoroDoc {
         mut diff: DiffBatch,
         container_remap: &mut FxHashMap<ContainerID, ContainerID>,
         skip_unreachable: bool,
-        align_revived_mergeable: bool,
         movable_plans: &mut FxHashMap<ContainerID, crate::undo::movable_list::Plan>,
         element_remap: &mut crate::undo::movable_list::ElementRemap,
     ) -> LoroResult<()> {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
         }
+        let mode = diff.mode();
+        let align_revived_mergeable = mode == crate::undo::DiffBatchMode::FullState;
 
         self.order_mergeable_removals(&mut diff, container_remap);
 
@@ -2944,7 +3204,8 @@ impl LoroDoc {
                     diff,
                     container_remap,
                     &mut full_state_targets,
-                    &mut revived_full_state,
+                    (mode != crate::undo::DiffBatchMode::Changes)
+                        .then_some(&mut revived_full_state),
                 )
             };
             // Fault injection after real operations exercises rollback.
@@ -8873,7 +9134,7 @@ impl LoroDoc {
 
 // Helpers of `LoroDoc::check_apply_diff_creates_no_unknown_container`
 
-fn resolve_container_remap(
+pub(crate) fn resolve_container_remap(
     mut id: ContainerID,
     container_remap: &FxHashMap<ContainerID, ContainerID>,
 ) -> (ContainerID, bool) {
