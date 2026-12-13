@@ -17,6 +17,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
 
 ## Context Index
 
+- Adaptive WASM storage, JSON reads and the experimental Node
+  document pool: [context/wasm-low-memory.md](context/wasm-low-memory.md).
 - Experimental hot-path allocation changes and their invariants:
   [context/hot-path-prototypes.md](context/hot-path-prototypes.md).
 
@@ -33,6 +35,10 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
   remains, which may all be dead.
   Stated with its four rules in `crates/loro-internal/src/undo/ownership.rs`
   and [context/undo-log.md](context/undo-log.md), "Which ops an undo may revert".
+- Undo container recovery: select the original or copy on the restored
+  document. A full revival event can mean zero edits to the selected text.
+  Preserve this distinction in replay, dry runs and detached catch-up.
+  See [context/undo-log.md](context/undo-log.md), "Which state comes back".
 - Undo/redo item boundaries, and skipping steps that remote edits left with no
   effect (`undo/dead_steps.rs`: only inside undo/redo, a dry run of the undo
   pipeline, no `on_pop`, nothing on import):

@@ -1,6 +1,34 @@
 # Rich-Text Insert Positions and Delete IDs
 
-Verified against code 2026-11-18.
+Verified against code 2026-12-13 (style boundaries and legacy marks).
+
+## Selections inside a Unicode scalar
+
+An emoji such as `😀` takes two UTF-16 units and four UTF-8 bytes.
+`RichtextState::split_code_point` returns its enclosing range when an offset
+falls inside it. Insert and delete reject that offset. Marks and unmarks
+expand the selection to include the whole scalar (#1370).
+
+Align in `TextHandler::prepare_mark_params` while holding the text state.
+Both the operation and the event use that selection (`MarkRange`). Doing
+this in `mark` alone misses `applyDelta`, which calls `mark_with_txn`
+directly. Rounding both ends to the same position can turn a nonempty
+selection into a zero-length style.
+
+### Reading legacy empty marks
+
+Older writers turned `mark_utf16(2..3)` in `a😀b` into a mark at `2..2`.
+The writer's text stayed plain. Its internal sequence became
+`a 😀 [start] [end] b`. An insert before the anchors then puts `b` at
+entity index 5. Dropping the anchors would break a later delete at 5.
+Expanding the old mark would change the recorded formatting.
+
+Replay both anchors with their original IDs. The first insertion shifts the
+end position by one, so equal recorded positions produce adjacent anchors.
+The [decoder rule](internal-encoding.md#legacy-empty-text-marks) applies to
+stored operations only. Keep rejecting empty selections in
+`TextHandler::validate_mark_args`. See `legacy_split_character_mark_preserves_later_edits`
+in `crates/loro/tests/text_invalid_ops.rs`.
 
 ## Where local text goes next to style anchors
 
@@ -17,8 +45,8 @@ position can name several entity positions. `find_best_insert_pos` picks one:
    expand before, an end anchor that expands after).
 2. Walk back over the scanned anchors while they prefer inserts before them.
 
-`TextHandler::insert` and both ends of `TextHandler::mark` go through
-`get_entity_index_for_text_insert`, which applies this rule. loro.js follows
+`TextHandler::insert` next to anchors and both ends of `TextHandler::mark`
+go through `get_entity_index_for_text_insert`, which applies this rule. loro.js follows
 the same rule from loro-dev/loro#1137 on (`LoroText.#insertPosition`).
 
 ## The insert cursor cache
@@ -48,6 +76,18 @@ miss preserves the cache. A partial single-leaf text deletion reuses the
 leaf and records its event-coordinate and entity prefixes. A removed leaf,
 a style anchor deletion, or a multi-leaf delete clears the cache. A later
 insert still checks the anchor rules before using the cached cursor.
+
+For plain text, validated event offsets are entity offsets if all three lengths
+(events, Unicode scalars and entities) agree. Checking just events against
+entities is insufficient. In WASM, two astral characters add two UTF-16 units
+and a single mark adds two entities, so the totals could agree by accident.
+In this case `short_text.test.ts` checks that the normal conversion still runs.
+
+When offsets do agree, `TextHandler::insert_with_txn_and_attr` can leave locating the
+leaf to the insertion itself. `RichtextState::text_ranges_for_delete` uses the
+leaf on the right at a boundary, takes the deleted ID from that leaf and saves
+the cursor for `drain_by_entity_index`. Multi-leaf deletes still walk each
+span and split by ID. Debug builds check the ranges against the general lookup.
 
 - Test: `richtext_state/insert_pos_cache_test.rs` compares every cached answer
   with a cold lookup for all five `PosType`s on random documents (all expand

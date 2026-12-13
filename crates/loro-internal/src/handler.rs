@@ -4,10 +4,7 @@ use crate::{
     container::{
         idx::ContainerIdx,
         list::list_op::{DeleteSpan, DeleteSpanWithId, ListOp},
-        richtext::{
-            richtext_state::{PosType, RichtextStateChunk},
-            RichtextState, StyleKey, StyleOp, TextStyleInfoFlag,
-        },
+        richtext::{richtext_state::PosType, RichtextState, StyleKey, StyleOp, TextStyleInfoFlag},
     },
     cursor::{Cursor, Side},
     delta::{StyleMeta, TreeExternalDiff},
@@ -28,7 +25,12 @@ use loro_common::{
 };
 use loro_common::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, fmt::Debug, ops::Deref, sync::Arc};
+use std::{
+    borrow::Cow,
+    fmt::Debug,
+    ops::{Deref, Range},
+    sync::Arc,
+};
 use tracing::{error, instrument};
 
 macro_rules! impl_handler_trait_common {
@@ -801,6 +803,12 @@ impl BasicHandler {
 #[derive(Clone)]
 pub struct TextHandler {
     inner: MaybeDetached<RichtextState>,
+}
+
+/// The operation and its event must describe the same aligned selection.
+struct MarkRange {
+    entity: Range<usize>,
+    event: Range<usize>,
 }
 
 impl HandlerTrait for TextHandler {
@@ -1664,7 +1672,9 @@ impl Handler {
             #[cfg(feature = "counter")]
             Self::Counter(x) => {
                 let delta = expect_diff!(Counter, "counter");
-                x.increment(delta)?;
+                for part in delta.into_increments()? {
+                    x.increment(part)?;
+                }
             }
             Self::Unknown(_) => {
                 // do nothing
@@ -1740,6 +1750,9 @@ macro_rules! with_richtext_state {
 }
 
 macro_rules! with_richtext_or_cached_str {
+    ($self:expr, |$s:ident| $state_body:expr) => {
+        with_richtext_or_cached_str!($self, true, |$s| $state_body, |_never| unreachable!())
+    };
     ($self:expr, $force_state:expr, |$s:ident| $state_body:expr, |$a:ident| $cached_body:expr) => {
         match &$self.inner {
             MaybeDetached::Detached(t) => {
@@ -1749,7 +1762,12 @@ macro_rules! with_richtext_or_cached_str {
             }
             MaybeDetached::Attached(a) if a.has_decoded_state() || $force_state => {
                 a.with_state(|state| {
-                    let $s = state.as_richtext_state_mut().unwrap().inner_mut();
+                    let state = state.as_richtext_state_mut().unwrap();
+                    #[cfg(feature = "low-memory")]
+                    if let Some($s) = state.try_packed() {
+                        return $state_body;
+                    }
+                    let $s = state.inner_mut();
                     $state_body
                 })
             }
@@ -1779,7 +1797,7 @@ impl TextHandler {
     }
 
     pub fn get_richtext_value(&self) -> LoroValue {
-        with_richtext_state!(self, |s| s.get_richtext_value())
+        with_richtext_or_cached_str!(self, |s| s.get_richtext_value())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1849,19 +1867,14 @@ impl TextHandler {
 
     pub fn iter(&self, mut callback: impl FnMut(&str) -> bool) {
         // Do not call user callbacks while holding the state lock; callbacks may re-enter Loro.
-        let spans: Vec<String> = with_richtext_state!(self, |s| {
-            s.iter_chunk()
-                .filter_map(|span| match span {
-                    RichtextStateChunk::Text(t) => Some(t.as_str().to_owned()),
-                    RichtextStateChunk::Style { .. } => None,
-                })
-                .collect()
-        });
-
-        for span in spans {
-            if !callback(span.as_str()) {
+        // One owned buffer and byte offsets avoid a separate allocation per edit.
+        let (text, ends) = with_richtext_or_cached_str!(self, |s| s.text_spans());
+        let mut start = 0;
+        for end in ends {
+            if !callback(&text[start..end]) {
                 return;
             }
+            start = end;
         }
     }
 
@@ -1966,7 +1979,11 @@ impl TextHandler {
         self.validate_text_boundary(start_index, pos_type)?;
         self.validate_text_boundary(end_index, pos_type)?;
 
-        let ans = with_richtext_state!(self, |s| s.slice_delta(start_index, end_index, pos_type))?;
+        let ans = with_richtext_or_cached_str!(self, |s| s.slice_delta(
+            start_index,
+            end_index,
+            pos_type
+        ))?;
         Ok(ans
             .into_iter()
             .map(|(s, a)| TextDelta::Insert {
@@ -2125,7 +2142,21 @@ impl TextHandler {
 
         let inner = self.inner.try_attached_state()?;
         let (entity_index, event_index, styles) = inner.with_state(|state| {
-            let rt = state.as_richtext_state_mut().unwrap().inner_mut();
+            let state = state.as_richtext_state_mut().unwrap();
+            #[cfg(feature = "low-memory")]
+            if attr.is_none_or(|a| a.is_empty()) {
+                if let Some(p) = state.try_packed() {
+                    let n = p.len(pos_type);
+                    if pos > n {
+                        return Err(out_of_bound(pos, n));
+                    }
+                    let (entity, event) = p
+                        .edit_position(pos, pos_type)
+                        .ok_or_else(|| text_boundary_error(pos, pos_type))?;
+                    return Ok((entity, event, StyleMeta::default()));
+                }
+            }
+            let rt = state.inner_mut();
 
             // Bounds check
             if pos_type != PosType::Entity {
@@ -2143,7 +2174,9 @@ impl TextHandler {
                 && !rt.has_style_anchors()
                 && normalize_pos_type(pos_type) == normalize_pos_type(PosType::Event)
             {
-                if cfg!(not(feature = "wasm")) {
+                // Without anchors or surrogate pairs the event offset already
+                // is the entity offset. Let the insertion locate its leaf once.
+                if rt.len_event() == rt.len_unicode() {
                     return Ok((pos, pos, StyleMeta::default()));
                 }
                 let (entity_index, _) = rt
@@ -2252,7 +2285,21 @@ impl TextHandler {
         let mut event_pos = 0;
         let mut event_len = 0;
         let ranges = inner.with_state(|state| {
-            let rt = state.as_richtext_state_mut().unwrap().inner_mut();
+            let state = state.as_richtext_state_mut().unwrap();
+            #[cfg(feature = "low-memory")]
+            if let Some(p) = state.try_packed() {
+                let end = checked_range_end(pos, len, p.len(pos_type))?;
+                let (a, start_event) = p
+                    .edit_position(pos, pos_type)
+                    .ok_or_else(|| text_boundary_error(pos, pos_type))?;
+                let (b, end_event) = p
+                    .edit_position(end, pos_type)
+                    .ok_or_else(|| text_boundary_error(end, pos_type))?;
+                event_pos = start_event;
+                event_len = end_event - start_event;
+                return Ok(p.delete_ranges(a, b));
+            }
+            let rt = state.inner_mut();
             let text_len = rt.len(pos_type);
             let end = checked_range_end(pos, len, text_len)
                 .inspect_err(|_| error!("pos={} len={} len={}", pos, len, text_len))?;
@@ -2273,7 +2320,7 @@ impl TextHandler {
                 event_len = event_end - event_pos;
             }
 
-            rt.get_text_entity_ranges(event_pos, event_len, PosType::Event)
+            rt.text_ranges_for_delete(event_pos, event_len)
         })?;
 
         //debug_assert_eq!(ranges.iter().map(|x| x.event_len).sum::<usize>(), len);
@@ -2330,11 +2377,12 @@ impl TextHandler {
         end: usize,
         pos_type: PosType,
         is_delete: bool,
-    ) -> LoroResult<Option<std::ops::Range<usize>>> {
+    ) -> LoroResult<Option<MarkRange>> {
         let len = state.len(pos_type);
         if end > len {
             return Err(out_of_bound(end, len));
         }
+        let Range { start, end } = state.align_mark_range(start..end, pos_type);
         let (entity_range, styles) =
             state.get_entity_range_and_text_styles_at_range(start..end, pos_type);
         // `styles` is None when the range spans multiple style ranges; fall
@@ -2350,7 +2398,11 @@ impl TextHandler {
         {
             return Ok(None);
         }
-        Ok(Some(entity_range))
+        Ok(Some(MarkRange {
+            entity: entity_range,
+            event: state.index_to_event_index(start, pos_type)
+                ..state.index_to_event_index(end, pos_type),
+        }))
     }
 
     fn validate_mark_args(start: usize, end: usize, value: &LoroValue) -> LoroResult<bool> {
@@ -2374,7 +2426,7 @@ impl TextHandler {
     ) -> Result<(), LoroError> {
         let key: InternalString = key.into();
         let is_delete = Self::validate_mark_args(start, end, value)?;
-        let Some(entity_range) =
+        let Some(range) =
             Self::prepare_mark_params(state, &key, value, start, end, pos_type, is_delete)?
         else {
             return Ok(());
@@ -2393,7 +2445,7 @@ impl TextHandler {
                 TextStyleInfoFlag::BOLD
             },
         });
-        state.mark_with_entity_index(entity_range, style_op);
+        state.mark_with_entity_index(range.entity, style_op);
         Ok(())
     }
 
@@ -2423,25 +2475,14 @@ impl TextHandler {
         let key: InternalString = key.into();
 
         let mut doc_state = inner.doc.state.lock();
-        let Some((entity_range, event_start, event_end)) =
-            doc_state.with_state_mut(inner.container_idx, |state| {
-                let state = state.as_richtext_state_mut().unwrap().inner_mut();
-                let Some(entity_range) = Self::prepare_mark_params(
-                    state, &key, &value, start, end, pos_type, is_delete,
-                )?
-                else {
-                    return LoroResult::Ok(None);
-                };
-                let event_start = state.index_to_event_index(start, pos_type);
-                let event_end = state.index_to_event_index(end, pos_type);
-                Ok(Some((entity_range, event_start, event_end)))
-            })?
+        let Some(range) = doc_state.with_state_mut(inner.container_idx, |state| {
+            let state = state.as_richtext_state_mut().unwrap().inner_mut();
+            Self::prepare_mark_params(state, &key, &value, start, end, pos_type, is_delete)
+        })?
         else {
             return Ok(());
         };
 
-        let entity_start = entity_range.start;
-        let entity_end = entity_range.end;
         let style_config = doc_state.config.text_style_config.read();
         let flag = if is_delete {
             style_config
@@ -2458,15 +2499,15 @@ impl TextHandler {
         txn.apply_local_op(
             inner.container_idx,
             crate::op::RawOpContent::List(ListOp::StyleStart {
-                start: entity_start as u32,
-                end: entity_end as u32,
+                start: range.entity.start as u32,
+                end: range.entity.end as u32,
                 key: key.clone(),
                 value: value.clone(),
                 info: flag,
             }),
             EventHint::Mark {
-                start: event_start as u32,
-                end: event_end as u32,
+                start: range.event.start as u32,
+                end: range.event.end as u32,
                 style: crate::container::richtext::Style { key, data: value },
             },
             &inner.doc,
@@ -2584,7 +2625,7 @@ impl TextHandler {
             return Ok(());
         }
 
-        let mut len = with_richtext_state!(self, |s| s.len(PosType::Event));
+        let mut len = self.len(PosType::Event);
         for pending_mark in marks {
             if pending_mark.start >= len {
                 self.insert_with_txn(
@@ -2613,9 +2654,23 @@ impl TextHandler {
 
     pub fn update(&self, text: &str, options: UpdateOptions) -> Result<(), UpdateTimeoutError> {
         let old_str = self.to_string();
-        let new = text.chars().map(|x| x as u32).collect::<Vec<u32>>();
-        let old = old_str.chars().map(|x| x as u32).collect::<Vec<u32>>();
-        let mut proxy = OperateProxy::new(text_update::DiffHook::new(self, &new));
+        let (start, before, after) = text_update::changed_region(&old_str, text);
+        if before.is_empty() {
+            if after.is_empty() {
+                return Ok(());
+            }
+            drop(old_str);
+            return Ok(self.insert_unicode(start, after)?);
+        }
+        if after.is_empty() {
+            let len = before.chars().count();
+            drop(old_str);
+            return Ok(self.delete_unicode(start, len)?);
+        }
+        let old = before.chars().map(u32::from).collect::<Vec<_>>();
+        drop(old_str);
+        let new = after.chars().map(u32::from).collect::<Vec<_>>();
+        let mut proxy = OperateProxy::new(text_update::DiffHook::new(self, &new, start));
         let result = diff(&mut proxy, options, &old, &new);
         proxy.unwrap().finish(result)
     }
@@ -2660,9 +2715,8 @@ impl TextHandler {
     ) -> Option<Cursor> {
         match &self.inner {
             MaybeDetached::Detached(_) => None,
-            MaybeDetached::Attached(a) => {
-                let (id, len, origin_pos) = a.with_state(|s| {
-                    let s = s.as_richtext_state_mut().unwrap().inner_mut();
+            MaybeDetached::Attached(_) => {
+                let (id, len, origin_pos) = with_richtext_or_cached_str!(self, |s| {
                     let kind = if get_by_event_index {
                         PosType::Event
                     } else {
@@ -2685,11 +2739,11 @@ impl TextHandler {
     }
 
     pub(crate) fn convert_entity_index_to_event_index(&self, entity_index: usize) -> usize {
-        with_richtext_state!(self, |s| s.entity_index_to_event_index(entity_index))
+        with_richtext_or_cached_str!(self, |s| s.entity_index_to_event_index(entity_index))
     }
 
     pub fn get_delta(&self) -> Vec<TextDelta> {
-        with_richtext_state!(self, |s| s.to_text_delta())
+        with_richtext_or_cached_str!(self, |s| s.to_text_delta())
     }
 
     pub fn is_deleted(&self) -> bool {
@@ -4146,6 +4200,7 @@ pub mod counter {
     use loro_common::LoroResult;
 
     use crate::{
+        counter_sum::CounterSum,
         txn::{EventHint, Transaction},
         HandlerTrait,
     };
@@ -4154,20 +4209,20 @@ pub mod counter {
 
     #[derive(Clone)]
     pub struct CounterHandler {
-        pub(super) inner: MaybeDetached<f64>,
+        pub(super) inner: MaybeDetached<CounterSum>,
     }
 
     impl CounterHandler {
         pub fn new_detached() -> Self {
             Self {
-                inner: MaybeDetached::new_detached(0.),
+                inner: MaybeDetached::new_detached(CounterSum::default()),
             }
         }
 
         pub fn increment(&self, n: f64) -> LoroResult<()> {
             self.inner.edit_with_txn(
                 |v| {
-                    *v += n;
+                    v.add(n, false);
                     Ok(())
                 },
                 |txn| self.increment_with_txn(txn, n),
@@ -4193,7 +4248,23 @@ pub mod counter {
         }
 
         pub fn clear(&self) -> LoroResult<()> {
-            self.decrement(self.get_value().into_double().unwrap())
+            self.inner.edit_with_txn(
+                |v| {
+                    *v = CounterSum::default();
+                    Ok(())
+                },
+                |txn| {
+                    let parts = self
+                        .inner
+                        .try_attached_state()?
+                        .with_state(|s| s.as_counter_state().unwrap().value().clone())
+                        .into_increments()?;
+                    for part in parts {
+                        self.increment_with_txn(txn, -part)?;
+                    }
+                    Ok(())
+                },
+            )
         }
     }
 
@@ -4206,7 +4277,7 @@ pub mod counter {
             match &self.inner {
                 MaybeDetached::Detached(t) => {
                     let t = t.lock();
-                    t.value.into()
+                    t.value.value().into()
                 }
                 MaybeDetached::Attached(a) => a.get_value(),
             }
@@ -4228,7 +4299,9 @@ pub mod counter {
                     let inner = create_handler(parent, self_id);
                     let c = inner.into_counter().unwrap();
 
-                    c.increment_with_txn(txn, v.value)?;
+                    for part in v.value.clone().into_increments()? {
+                        c.increment_with_txn(txn, part)?;
+                    }
 
                     v.attached = c.attached_handler().cloned();
                     Ok(c)
@@ -4236,8 +4309,12 @@ pub mod counter {
                 MaybeDetached::Attached(a) => {
                     let new_inner = create_handler(a, self_id);
                     let ans = new_inner.into_counter().unwrap();
-                    let delta = *self.get_value().as_double().unwrap();
-                    ans.increment_with_txn(txn, delta)?;
+                    let parts = a
+                        .with_state(|s| s.as_counter_state().unwrap().value().clone())
+                        .into_increments()?;
+                    for part in parts {
+                        ans.increment_with_txn(txn, part)?;
+                    }
                     Ok(ans)
                 }
             }
@@ -4499,6 +4576,32 @@ mod test {
                 serde_json::json!([
                     {"insert": "hello new", "attributes": {"bold": true}},
                     {"insert": " world"}
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn transaction_marks_align_partial_code_points_before_sync() {
+        for (kind, start, end) in [(PosType::Utf16, 2, 3), (PosType::Bytes, 2, 4)] {
+            let doc = LoroDoc::new();
+            let text = doc.get_text("t");
+            let mut txn = doc.txn().unwrap();
+            text.insert_with_txn(&mut txn, 0, "a😀b", PosType::Unicode)
+                .unwrap();
+            text.mark_with_txn(&mut txn, start, end, "bold", true.into(), kind)
+                .unwrap();
+            txn.commit().unwrap();
+
+            let peer = LoroDoc::new();
+            peer.import(&doc.export(ExportMode::all_updates()).unwrap())
+                .unwrap();
+            assert_eq!(
+                peer.get_text("t").get_richtext_value().to_json_value(),
+                serde_json::json!([
+                    {"insert": "a"},
+                    {"insert": "😀", "attributes": {"bold": true}},
+                    {"insert": "b"}
                 ])
             );
         }

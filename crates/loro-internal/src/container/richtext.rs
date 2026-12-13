@@ -12,6 +12,8 @@
 
 pub(crate) mod config;
 mod fugue_span;
+#[cfg(feature = "low-memory")]
+pub(crate) mod packed;
 pub(crate) mod richtext_state;
 mod style_range_map;
 pub(crate) mod tracker;
@@ -72,6 +74,7 @@ impl StyleOp {
         id: loro_common::ID,
         style: &crate::container::list::list_op::StyleOp,
     ) -> Self {
+        debug_assert!(style.has_replayable_range());
         Self {
             lamport,
             peer: id.peer,
