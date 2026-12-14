@@ -30,7 +30,7 @@ use crate::id::{Counter, PeerID, ID};
 use crate::kv_store::SharedBlockCache;
 use crate::op::{FutureInnerContent, InnerContent, ListSlice, RawOpContent, RemoteOp, RichOp};
 use crate::span::{HasCounterSpan, HasLamportSpan};
-use crate::state::DocState;
+use crate::state::{DocState, State, TreeParentId};
 use crate::version::{Frontiers, ImVersionVector, VersionVector};
 use crate::LoroError;
 use change_store::{BlockOpRef, ChangeStoreRollback};
@@ -42,8 +42,123 @@ pub use self::loro_dag::{AppDag, AppDagNode, FrontiersNotIncluded};
 pub(crate) use change_store::{encode_change_block, encode_single_op_update};
 pub use change_store::{BlockChangeRef, ChangeStore};
 
-#[cfg(feature = "low-memory")]
 const MAP_WINDOW: u64 = 4 * 1024 * 1024;
+
+pub(crate) const MIN_PAGED_IMPORT_PACK_WINDOW: usize = 512 * 1024;
+
+enum LocalPackAction {
+    None,
+    PackParsed,
+    PackAndSeal(Option<crate::kv_store::SnapshotWriter>),
+}
+
+/// Runtime policy controlling automatic history packing, cold streaming, and
+/// paged snapshot offloading.
+///
+/// Local auto-packing defaults to enabled on `wasm32` (or whenever a paged
+/// snapshot / `history_writer` is attached) so native callers keep predictable
+/// edit grouping and memory-budget accounting without any compile-time feature
+/// flags.
+struct HistoryPackPolicy {
+    auto_pack_local: bool,
+    /// Cumulative bytes of large (>= 4 KiB) local map payloads so small spans
+    /// also stream cold history after large values have been flushed.
+    large_map_bytes: u64,
+    history_writer: Option<crate::kv_store::SnapshotWriter>,
+    /// Set only for snapshots that can also store newly encoded blocks.
+    paged_import_bytes: Option<usize>,
+}
+
+#[allow(clippy::derivable_impls)]
+impl Default for HistoryPackPolicy {
+    fn default() -> Self {
+        Self {
+            auto_pack_local: cfg!(target_arch = "wasm32"),
+            large_map_bytes: 0,
+            history_writer: None,
+            paged_import_bytes: None,
+        }
+    }
+}
+
+impl HistoryPackPolicy {
+    fn set_history_writer(&mut self, writer: crate::kv_store::SnapshotWriter) {
+        self.history_writer = Some(writer);
+        self.auto_pack_local = true;
+    }
+
+    fn enable_paged_imports(&mut self) {
+        self.paged_import_bytes = Some(0);
+        self.auto_pack_local = true;
+    }
+
+    fn reset_for_empty_doc(&mut self) {
+        self.large_map_bytes = 0;
+        self.paged_import_bytes = None;
+        self.auto_pack_local = cfg!(target_arch = "wasm32") || self.history_writer.is_some();
+    }
+
+    #[inline]
+    fn should_stream_cold(&self) -> bool {
+        self.paged_import_bytes.is_some() || self.large_map_bytes >= MAP_WINDOW
+    }
+
+    /// Record a local change and decide what compaction/sealing step (if any)
+    /// to run after inserting it into the DAG.
+    fn plan_local_pack(&mut self, change: &Change) -> LocalPackAction {
+        const PARSED_WINDOW: i32 = 64 * 1024;
+        const KV_WINDOW: i32 = 1024 * 1024;
+        let start = change.id.counter;
+        let end = change.ctr_end();
+        let bytes = change.large_map_bytes() as u64;
+        let before = self.large_map_bytes;
+        self.large_map_bytes = before.saturating_add(bytes);
+        if !self.auto_pack_local {
+            return LocalPackAction::None;
+        }
+        let large_values = before / MAP_WINDOW != self.large_map_bytes / MAP_WINDOW;
+        // A single transaction larger than the entire preceding map payload
+        // still shares its values with the current state. Do not allocate an
+        // extra encoding of it just because its size crossed the threshold.
+        // Repeated overwrites must still pack old history.
+        let defer = bytes > MAP_WINDOW && bytes > before;
+        if defer {
+            return LocalPackAction::None;
+        }
+        if large_values || start / KV_WINDOW != end / KV_WINDOW {
+            let writer = self
+                .history_writer
+                .filter(|_| self.large_map_bytes >= MAP_WINDOW);
+            LocalPackAction::PackAndSeal(writer)
+        } else if start / PARSED_WINDOW != end / PARSED_WINDOW {
+            LocalPackAction::PackParsed
+        } else {
+            LocalPackAction::None
+        }
+    }
+
+    /// Accumulate accepted imported bytes on a paged document and return
+    /// whether the packing window was crossed (resetting the accumulator).
+    fn record_imported_bytes(&mut self, added: usize, can_pack: bool) -> bool {
+        let Some(bytes) = self.paged_import_bytes.as_mut() else {
+            return false;
+        };
+        *bytes = bytes.saturating_add(added);
+        // Amortize a paged merge across a longer burst when there is room.
+        // Use live allocations: WASM linear memory never shrinks after a spike.
+        let live = crate::memory::tracked_allocated_heap_bytes();
+        let window = if live > 0 && live < 16 * 1024 * 1024 {
+            2 * 1024 * 1024
+        } else {
+            MIN_PAGED_IMPORT_PACK_WINDOW
+        };
+        if *bytes < window || !can_pack {
+            return false;
+        }
+        self.paged_import_bytes = Some(0);
+        true
+    }
+}
 
 /// [OpLog] store all the ops i.e. the history.
 /// It allows multiple [AppState] to attach to it.
@@ -58,15 +173,7 @@ pub struct OpLog {
     visible_op_count: Arc<AtomicUsize>,
     change_store: ChangeStore,
     history_cache: Mutex<ContainerHistoryCache>,
-    #[cfg(feature = "low-memory")]
-    // Cumulative so small spans also use the streaming path after
-    // large local values have been flushed (one counter can be megabytes).
-    large_map_bytes: u64,
-    #[cfg(feature = "low-memory")]
-    history_writer: Option<crate::kv_store::SnapshotWriter>,
-    /// Set only for snapshots that can also store newly encoded blocks.
-    #[cfg(feature = "low-memory")]
-    pub(crate) paged_import_bytes: Option<usize>,
+    pack_policy: HistoryPackPolicy,
     /// Pending changes that haven't been applied to the dag.
     /// A change can be imported only when all its deps are already imported.
     /// Key is the ID of the missing dep
@@ -93,18 +200,32 @@ pub(crate) struct ImportRollback {
     /// previous op of the same change, not validated yet
     /// (`OpLog::validate_style_end_anchors_in_import_scope`).
     style_end_refs: Vec<StyleEndRef>,
-    /// Tree `Create`/`Move` ops inserted in this scope that name a parent node, and
-    /// `Delete` ops, not validated yet
+    /// Every tree op of the remote changes inserted in this scope, in insertion
+    /// (causal) order, not validated yet
     /// (`OpLog::validate_tree_parent_refs_in_import_scope`).
     tree_parent_refs: Vec<TreeParentRef>,
+    /// The op log's version when this scope began.
+    start_vv: Arc<VersionVector>,
 }
 
 struct TreeParentRef {
     container: ContainerIdx,
     op_id: ID,
-    /// The parent a `Create`/`Move` names, or the target of a `Delete`.
+    /// The node the op needs in its causal history: the parent a `Create`/`Move`
+    /// names, or the target of a `Delete`. Only read when `check_exists` is set.
     parent: TreeID,
+    /// The op's target.
+    target: TreeID,
+    /// The first counter of the op's change.
+    change_start: Counter,
+    /// Where the op places `target` (`Deleted` for a delete).
+    new_parent: TreeParentId,
     is_delete: bool,
+    /// A `TreeOp::Create` whose target equals `TreeID::from_id(op_id)`.
+    is_fresh_create: bool,
+    /// False when the op names no node, or an earlier op of the same change
+    /// created or moved `parent`.
+    check_exists: bool,
 }
 
 /// The op that has a tree node's id, and the tree it is in.
@@ -112,6 +233,192 @@ struct TreeParentRef {
 struct ResolvedTreeParent {
     id: ID,
     container: ContainerIdx,
+}
+
+/// The live tree state at the version before an import, plus the imported tree ops
+/// replayed on top of it, per tree, as long as they form one causal chain after that
+/// version (`OpLog::validate_tree_edge`).
+struct LiveTreeOverlay<'a> {
+    state: &'a mut DocState,
+    /// The version `state` is at.
+    vv: &'a VersionVector,
+    /// `None` once a tree's imported ops stop extending the live state in one chain.
+    trees: FxHashMap<ContainerIdx, Option<TreeOverlay>>,
+}
+
+#[derive(Default)]
+struct TreeOverlay {
+    /// Parents set by the imported ops replayed so far.
+    parents: FxHashMap<TreeID, TreeParentId>,
+    /// The end counter of the last replayed op of each peer.
+    replayed: FxHashMap<PeerID, Counter>,
+    /// The last replayed op and the counter range of its DAG node. A later op in that
+    /// node only depends on the ops before it in the node, so it is still in the chain
+    /// without comparing versions.
+    run: Option<OverlayRun>,
+}
+
+struct OverlayRun {
+    peer: PeerID,
+    last: Counter,
+    node_end: Counter,
+}
+
+impl LiveTreeOverlay<'_> {
+    fn is_open(&self, container: ContainerIdx) -> bool {
+        !matches!(self.trees.get(&container), Some(None))
+    }
+
+    /// Whether `node` is absent from the live tree, i.e. no op at or before the
+    /// version the import scope started at created or moved it. A tree the state does
+    /// not hold counts as absent only when that version is empty.
+    fn lacks_node(&mut self, container: ContainerIdx, node: &TreeID) -> bool {
+        match self.state.store.get_container(container) {
+            Some(State::TreeState(tree)) => tree.parent(node).is_none(),
+            None => self.vv.is_empty(),
+            Some(_) => false,
+        }
+    }
+
+    /// Whether `edge` closes a cycle as of `r`, then replays `r`. `None`, and the tree
+    /// falls back to the history cache from now on, when the live state plus the
+    /// replayed ops is not exactly the version `before` the op.
+    fn check_and_apply(
+        &mut self,
+        r: &TreeParentRef,
+        edge: Option<TreeID>,
+        before: &VersionVector,
+        node: &AppDagNode,
+    ) -> Option<bool> {
+        let entry = self.trees.entry(r.container).or_insert_with(|| {
+            matches!(
+                self.state.store.get_container(r.container),
+                Some(State::TreeState(_))
+            )
+            .then(TreeOverlay::default)
+        });
+        let in_chain = entry.as_ref().is_some_and(|tree| {
+            before.includes_vv(self.vv)
+                && tree
+                    .replayed
+                    .iter()
+                    .all(|(peer, end)| before.get(peer).copied().unwrap_or(0) >= *end)
+        });
+        // Ops of this tree outside `before` that are not replayed here would be in
+        // neither, but every imported tree op is replayed in causal order, and the
+        // live state holds exactly the ops of `vv`.
+        if !in_chain {
+            *entry = None;
+            return None;
+        }
+        let tree = entry.as_mut().expect("checked in_chain");
+        tree.run = Some(OverlayRun {
+            peer: r.op_id.peer,
+            last: r.op_id.counter,
+            node_end: node.cnt + node.len as Counter,
+        });
+        Some(walk_and_apply(self.state, tree, r, edge))
+    }
+
+    /// [`Self::check_and_apply`] for the first op of a tree whose DAG node starts
+    /// right at the live version: its deps are the live frontiers and its author's
+    /// earlier ops are all in the live version, so the op's version is the live
+    /// version plus its own node's earlier ops, without building that version.
+    /// `None` when that is not shown.
+    fn extend_live(
+        &mut self,
+        r: &TreeParentRef,
+        edge: Option<TreeID>,
+        node: &AppDagNode,
+    ) -> Option<bool> {
+        if node.deps != self.state.frontiers
+            || self.vv.get(&r.op_id.peer).copied().unwrap_or(0) != node.cnt
+        {
+            return None;
+        }
+        let entry = self.trees.entry(r.container).or_insert_with(|| {
+            matches!(
+                self.state.store.get_container(r.container),
+                Some(State::TreeState(_))
+            )
+            .then(TreeOverlay::default)
+        });
+        let tree = entry.as_mut()?;
+        if !tree.replayed.is_empty() {
+            return None;
+        }
+        tree.run = Some(OverlayRun {
+            peer: r.op_id.peer,
+            last: r.op_id.counter,
+            node_end: node.cnt + node.len as Counter,
+        });
+        Some(walk_and_apply(self.state, tree, r, edge))
+    }
+
+    /// [`Self::check_and_apply`] for an op that follows the tree's last replayed op
+    /// in the same DAG node, without its version. `None` when it does not.
+    fn continue_run(&mut self, r: &TreeParentRef, edge: Option<TreeID>) -> Option<bool> {
+        let tree = self.trees.get_mut(&r.container)?.as_mut()?;
+        let run = tree.run.as_mut()?;
+        if run.peer != r.op_id.peer
+            || r.op_id.counter <= run.last
+            || r.op_id.counter >= run.node_end
+        {
+            return None;
+        }
+        run.last = r.op_id.counter;
+        Some(walk_and_apply(self.state, tree, r, edge))
+    }
+}
+
+fn tree_cycle_err(op_id: ID) -> LoroError {
+    LoroError::DecodeError(
+        format!("Tree op {op_id} would create a parent cycle in its causal history")
+            .into_boxed_str(),
+    )
+}
+
+/// Walks up from `parent` through the parents that earlier ops of the current change
+/// set. `Some(true)` when it meets `target`, `Some(false)` when it ends at the root or
+/// the deleted root, `None` when it reaches a node the change did not place.
+fn walk_parents_set_in_change(
+    in_change: &FxHashMap<(ContainerIdx, TreeID), TreeParentId>,
+    container: ContainerIdx,
+    parent: TreeID,
+    target: TreeID,
+) -> Option<bool> {
+    let mut node = parent;
+    for _ in 0..=in_change.len() {
+        if node == target {
+            return Some(true);
+        }
+        match in_change.get(&(container, node))? {
+            TreeParentId::Node(next) => node = *next,
+            _ => return Some(false),
+        }
+    }
+    unreachable!("parents set by checked ops of one change form no cycle")
+}
+
+/// Whether `edge` closes a cycle in the live tree plus `tree`'s replayed ops; if not,
+/// replays `r` into `tree`.
+fn walk_and_apply(
+    state: &mut DocState,
+    tree: &mut TreeOverlay,
+    r: &TreeParentRef,
+    edge: Option<TreeID>,
+) -> bool {
+    let cyclic = edge.is_some_and(|parent| {
+        let Some(State::TreeState(live)) = state.store.get_container(r.container) else {
+            unreachable!("the tree state was present when its overlay opened")
+        };
+        live.is_ancestor_with_overlay(&r.target, parent, &tree.parents)
+    });
+    if !cyclic {
+        tree.parents.insert(r.target, r.new_parent);
+        tree.replayed.insert(r.op_id.peer, r.op_id.counter + 1);
+    }
+    cyclic
 }
 
 struct StyleEndRef {
@@ -223,21 +530,18 @@ pub(crate) fn state_apply_can_reject(ty: ContainerType) -> bool {
 }
 
 /// The node a tree op needs to exist: the parent a `Create`/`Move` names (`None` for
-/// the root and the deleted root), or the target of a `Delete` (with `true`).
-fn tree_op_node_ref(content: &InnerContent) -> Option<(TreeID, bool)> {
-    match content {
-        InnerContent::Tree(op) => match &**op {
-            TreeOp::Create {
-                parent: Some(parent),
-                ..
-            }
-            | TreeOp::Move {
-                parent: Some(parent),
-                ..
-            } if !parent.is_deleted_root() => Some((*parent, false)),
-            TreeOp::Delete { target } => Some((*target, true)),
-            _ => None,
-        },
+/// the root and the deleted root), or the target of a `Delete`.
+fn tree_op_named_node(op: &TreeOp) -> Option<TreeID> {
+    match op {
+        TreeOp::Create {
+            parent: Some(parent),
+            ..
+        }
+        | TreeOp::Move {
+            parent: Some(parent),
+            ..
+        } if !parent.is_deleted_root() => Some(*parent),
+        TreeOp::Delete { target } => Some(*target),
         _ => None,
     }
 }
@@ -258,7 +562,9 @@ pub(super) fn import_op_can_reject(op: &crate::op::Op, detached: bool) -> bool {
                 op.content,
                 InnerContent::List(list_op::InnerListOp::StyleEnd)
             ),
-            ContainerType::Tree => tree_op_node_ref(&op.content).is_some(),
+            ContainerType::Tree => {
+                matches!(&op.content, InnerContent::Tree(t) if tree_op_named_node(t).is_some())
+            }
             _ => false,
         }
     } else {
@@ -288,12 +594,7 @@ impl OpLog {
             dag: AppDag::new(change_store.clone()),
             change_store,
             arena,
-            #[cfg(feature = "low-memory")]
-            large_map_bytes: 0,
-            #[cfg(feature = "low-memory")]
-            history_writer: None,
-            #[cfg(feature = "low-memory")]
-            paged_import_bytes: None,
+            pack_policy: HistoryPackPolicy::default(),
             pending_changes: Default::default(),
             batch_importing: false,
             configure: cfg,
@@ -363,9 +664,12 @@ impl OpLog {
 
     /// Let new documents archive large local map values in the same host
     /// storage as a paged snapshot. The writer must never call user code.
-    #[cfg(feature = "low-memory")]
     pub fn set_history_writer(&mut self, writer: crate::kv_store::SnapshotWriter) {
-        self.history_writer = Some(writer);
+        self.pack_policy.set_history_writer(writer);
+    }
+
+    pub(crate) fn enable_paged_imports(&mut self) {
+        self.pack_policy.enable_paged_imports();
     }
 
     pub fn change_store(&self) -> &ChangeStore {
@@ -501,22 +805,28 @@ impl OpLog {
             for op in change.ops.iter() {
                 let prev = prev_op.replace(op);
                 if !from_local && op.container.get_type() == ContainerType::Tree {
-                    // Honest peers create a node before they use it as a parent or
-                    // delete it, so a node created earlier in the same change needs no
-                    // history lookup.
-                    if let Some((parent, is_delete)) = tree_op_node_ref(&op.content) {
-                        if !created_in_change.contains(&(op.container, parent)) {
-                            rollback.tree_parent_refs.push(TreeParentRef {
-                                container: op.container,
-                                op_id: ID::new(change.id.peer, op.counter),
-                                parent,
-                                is_delete,
-                            });
-                        }
-                    }
+                    // Every tree op is recorded: an earlier op in this change can
+                    // establish existence, but each parent edge is still checked against
+                    // the author's tree, and the live-state check replays them all.
                     if let InnerContent::Tree(tree_op) = &op.content {
+                        let op_id = ID::new(change.id.peer, op.counter);
+                        let target = tree_op.target();
+                        let named = tree_op_named_node(tree_op);
+                        rollback.tree_parent_refs.push(TreeParentRef {
+                            container: op.container,
+                            op_id,
+                            parent: named.unwrap_or(target),
+                            target,
+                            change_start: change.id.counter,
+                            new_parent: tree_op.parent_id(),
+                            is_delete: matches!(&**tree_op, TreeOp::Delete { .. }),
+                            is_fresh_create: matches!(&**tree_op, TreeOp::Create { .. })
+                                && target == TreeID::from_id(op_id),
+                            check_exists: named
+                                .is_some_and(|n| !created_in_change.contains(&(op.container, n))),
+                        });
                         if matches!(&**tree_op, TreeOp::Create { .. } | TreeOp::Move { .. }) {
-                            created_in_change.insert((op.container, tree_op.target()));
+                            created_in_change.insert((op.container, target));
                         }
                     }
                     continue;
@@ -613,10 +923,15 @@ impl OpLog {
         arena: SharedArenaRollback,
         old_vv: Arc<VersionVector>,
     ) {
-        debug_assert!(self.import_rollback.is_none());
+        assert!(
+            self.import_rollback.is_none(),
+            "nested OpLog import rollback scopes are not allowed"
+        );
         self.dag.begin_import_rollback(old_vv.clone());
+        self.change_store.begin_rollback();
         self.import_rollback = Some(ImportRollback {
             arena,
+            start_vv: old_vv.clone(),
             change_store: ChangeStoreRollback::new(old_vv),
             pending: Default::default(),
             movable_list_refs: Vec::new(),
@@ -627,16 +942,17 @@ impl OpLog {
 
     /// Whether an import rollback scope is currently open.
     ///
-    /// Scopes cannot nest: [`Self::begin_import_rollback_with_arena`] overwrites the
-    /// journal, and the matching commit/rollback clears it. Callers that may run
-    /// inside another scope (e.g. a blob imported by `LoroDoc::import_batch`) must
-    /// check this first and leave the scope to its owner.
+    /// Scopes cannot nest: [`Self::begin_import_rollback_with_arena`] panics if a
+    /// scope is already open, and the matching commit/rollback clears it. Callers
+    /// that may run inside another scope (e.g. a blob imported by `LoroDoc::import_batch`)
+    /// must check this first and leave the scope to its owner.
     pub(crate) fn has_import_rollback(&self) -> bool {
         self.import_rollback.is_some()
     }
 
     pub(crate) fn commit_import_rollback(&mut self) {
         self.dag.commit_import_rollback();
+        self.change_store.commit_rollback();
         self.import_rollback = None;
     }
 
@@ -792,6 +1108,7 @@ impl OpLog {
         self.configure = configure;
         self.uncommitted_change = None;
         self.import_rollback = None;
+        self.pack_policy.reset_for_empty_doc();
         self.visible_op_count
             .store(0, std::sync::atomic::Ordering::Release);
     }
@@ -835,38 +1152,25 @@ impl OpLog {
         self.change_store.install_kv_backend(new_backend);
     }
 
-    /// Count accepted inputs, not just local counters. A receiving client can
-    /// otherwise retain every decoded remote operation indefinitely. Only
-    /// pack after the outer import scope has committed.
-    #[cfg(feature = "low-memory")]
+    /// Count accepted inputs on a paged document and flush/seal history once
+    /// the burst window is crossed (only after the outer import scope commits).
+    /// Returns `true` when packing ran, signalling `LoroDoc` that it may also
+    /// demote cold state containers.
     pub(crate) fn pack_imported_bytes(&mut self, added: usize) -> bool {
-        let Some(bytes) = self.paged_import_bytes.as_mut() else {
-            return false;
-        };
-        *bytes = bytes.saturating_add(added);
-        // Amortize a paged merge across a longer burst when there is room.
-        // Use live allocations: WASM linear memory never shrinks after a spike.
-        let live = crate::memory::tracked_allocated_heap_bytes();
-        let window = if live > 0 && live < 16 * 1024 * 1024 {
-            2 * 1024 * 1024
-        } else {
-            512 * 1024
-        };
-        if *bytes < window || self.has_import_rollback() || self.dag.has_pending_txn() {
+        let can_pack = !self.has_import_rollback() && !self.dag.has_pending_txn();
+        if !self.pack_policy.record_imported_bytes(added, can_pack) {
             return false;
         }
-        self.paged_import_bytes = Some(0);
         self.change_store
-            .pack_edits(self.dag.vv(), self.dag.frontiers());
-        self.change_store.seal_buffer(None);
+            .flush_and_compact_cache(self.dag.vv(), self.dag.frontiers(), false);
+        self.change_store.seal_buffer();
         true
     }
 
     pub(crate) fn compact_history(&self) {
         if self.import_rollback.is_none() && !self.dag.has_pending_txn() {
             self.change_store
-                .flush_and_compact(self.dag.vv(), self.dag.frontiers());
-            self.change_store.compact_parsed_blocks();
+                .flush_and_compact_cache(self.dag.vv(), self.dag.frontiers(), true);
         }
     }
 
@@ -932,37 +1236,30 @@ impl OpLog {
         // crossed counter windows so a long insertion cannot skip a flush.
         // Seal cold blocks less often. Never trigger a growing merge of
         // earlier history on a single keystroke.
-        #[cfg(feature = "low-memory")]
-        let (pack, flush) = {
-            const PARSED_WINDOW: i32 = 64 * 1024;
-            const KV_WINDOW: i32 = 1024 * 1024;
-            let start = change.id.counter;
-            let end = change.ctr_end();
-            let bytes = change.large_map_bytes() as u64;
-            let before = self.large_map_bytes;
-            self.large_map_bytes = before.saturating_add(bytes);
-            let large_values = before / MAP_WINDOW != self.large_map_bytes / MAP_WINDOW;
-            // A single transaction larger than the entire preceding map
-            // payload still shares its values with the current state. Do
-            // not allocate an extra encoding of it just because its size
-            // crossed the threshold. Repeated overwrites must still pack
-            // old history. The DAG is only stable *after* insertion.
-            let defer = bytes > MAP_WINDOW && bytes > before;
-            (
-                !defer && (large_values || start / PARSED_WINDOW != end / PARSED_WINDOW),
-                large_values || start / KV_WINDOW != end / KV_WINDOW,
-            )
-        };
+        let action = self.pack_policy.plan_local_pack(&change);
         let update = self.insert_new_change_inner(change, true, encode_update);
-        #[cfg(feature = "low-memory")]
-        if pack && !self.has_import_rollback() && !self.dag.has_pending_txn() {
-            self.change_store
-                .pack_edits(self.dag.vv(), self.dag.frontiers());
-            if flush {
-                self.change_store.seal_buffer(
-                    self.history_writer
-                        .filter(|_| self.large_map_bytes >= MAP_WINDOW),
-                );
+        if !self.has_import_rollback() && !self.dag.has_pending_txn() {
+            match action {
+                LocalPackAction::None => {}
+                LocalPackAction::PackParsed => {
+                    self.change_store.flush_and_compact_cache(
+                        self.dag.vv(),
+                        self.dag.frontiers(),
+                        false,
+                    );
+                }
+                LocalPackAction::PackAndSeal(writer) => {
+                    self.change_store.flush_and_compact_cache(
+                        self.dag.vv(),
+                        self.dag.frontiers(),
+                        false,
+                    );
+                    if let Some(writer) = writer {
+                        self.change_store.seal_to_paged(writer);
+                    } else {
+                        self.change_store.seal_buffer();
+                    }
+                }
             }
         }
         Ok(update)
@@ -1086,14 +1383,11 @@ impl OpLog {
     }
 
     pub(crate) fn get_max_lamport_at(&self, id: ID) -> Lamport {
-        // Each checkout consults both endpoint changes. Looking them up via the
-        // parsed cache would retain every visited version of a large map value.
-        // The bound still uses the last op's start, not the requested counter.
-        #[cfg(feature = "low-memory")]
-        let change = self.change_store.replay_reader()(id);
-        #[cfg(not(feature = "low-memory"))]
-        let change = self.get_change_at(id);
-        change
+        // Each checkout consults both endpoint changes. Reading cold blocks
+        // uncached avoids pinning every visited version of a large map value
+        // in `mem_parsed_kv`.
+        self.change_store
+            .get_change_uncached(id)
             .map(|c| {
                 let change_counter = c.id.counter as u32;
                 c.lamport + c.ops().last().map(|op| op.counter).unwrap_or(0) as u32 - change_counter
@@ -1213,30 +1507,6 @@ impl OpLog {
         decode_oplog(self, data, values)
     }
 
-    fn add_change_containers(
-        change: &Change,
-        span: IdSpan,
-        containers: &mut FxHashSet<ContainerIdx>,
-        last_container: &mut Option<ContainerIdx>,
-    ) {
-        let start_counter = span.counter.min().max(change.id.counter);
-        let end_counter = span.counter.norm_end();
-        let start = change
-            .ops
-            .binary_search_by(|op| op.ctr_last().cmp(&start_counter))
-            .unwrap_or_else(|e| e);
-        for op in &change.ops.vec()[start..] {
-            if op.counter >= end_counter {
-                break;
-            }
-
-            if *last_container != Some(op.container) {
-                containers.insert(op.container);
-                *last_container = Some(op.container);
-            }
-        }
-    }
-
     /// Containers that have at least one op inside `spans`.
     ///
     /// Only `op.container` is needed, so this scans the borrowed changes
@@ -1249,23 +1519,16 @@ impl OpLog {
         // Consecutive ops overwhelmingly share a container; skip the hash
         // probe when it hasn't changed.
         let mut last_container = None;
+        let force_cold = self.pack_policy.should_stream_cold();
         for span in spans {
-            #[cfg(feature = "low-memory")]
-            let span = if self.paged_import_bytes.is_some()
-                || self.large_map_bytes >= MAP_WINDOW
-                || span.counter.end.saturating_sub(span.counter.start) >= 256
-            {
-                let span = self.change_store.collect_cold_span(span, &mut containers)?;
-                if span.counter.start == span.counter.end {
-                    continue;
-                }
-                span
-            } else {
-                span
-            };
-            for change in self.change_store.try_iter_changes(span)? {
-                Self::add_change_containers(&change, span, &mut containers, &mut last_container);
-            }
+            let stream_cold =
+                force_cold || span.counter.end.saturating_sub(span.counter.start) >= 256;
+            self.change_store.collect_span_containers(
+                span,
+                stream_cold,
+                &mut containers,
+                &mut last_container,
+            )?;
         }
 
         Ok(containers)
@@ -1770,21 +2033,15 @@ impl OpLog {
         let mut last_dag_node_start: Option<ID> = None;
         // A backwards checkout walks the changes being undone. Keeping every
         // discarded value in the parsed change cache defeats history packing.
-        #[cfg(feature = "low-memory")]
         let mut cold = self.change_store.replay_reader();
-        #[cfg(feature = "low-memory")]
+        let stream_cold = diff_mode == DiffMode::Checkout || self.pack_policy.should_stream_cold();
         let mut read_change = move |id| {
-            if diff_mode == DiffMode::Checkout
-                || self.large_map_bytes >= MAP_WINDOW
-                || self.paged_import_bytes.is_some()
-            {
+            if stream_cold {
                 cold(id)
             } else {
                 self.change_store.get_change(id)
             }
         };
-        #[cfg(not(feature = "low-memory"))]
-        let read_change = move |id| self.change_store.get_change(id);
         Ok((
             ReplayBase {
                 vv: replay_base_vv.clone(),
@@ -1954,19 +2211,37 @@ impl OpLog {
         Ok(self.is_shallow() && self.with_history_cache(in_shallow_root))
     }
 
+    pub(crate) fn has_tree_parent_refs_in_import_scope(&self) -> bool {
+        self.import_rollback
+            .as_ref()
+            .is_some_and(|r| !r.tree_parent_refs.is_empty())
+    }
+
     /// Run every op reference check of the open import rollback scope:
     /// [`Self::validate_style_end_anchors_in_import_scope`],
     /// [`Self::validate_movable_list_elem_refs_in_import_scope`] and
     /// [`Self::validate_tree_parent_refs_in_import_scope`].
     pub(crate) fn validate_op_refs_in_import_scope(&mut self) -> Result<(), LoroError> {
+        self.validate_op_refs_in_import_scope_with_state(None)
+    }
+
+    /// Like [`Self::validate_op_refs_in_import_scope`], but optionally provides the
+    /// live `DocState` and its exact `VersionVector` so sequential tree cycle checks
+    /// can run in `O(depth)` without cold-replaying history cache. The state must be
+    /// exactly at the version the import rollback scope began at.
+    pub(crate) fn validate_op_refs_in_import_scope_with_state(
+        &mut self,
+        live_state: Option<(&mut DocState, &VersionVector)>,
+    ) -> Result<(), LoroError> {
         self.validate_style_end_anchors_in_import_scope()?;
         self.validate_movable_list_elem_refs_in_import_scope()?;
-        self.validate_tree_parent_refs_in_import_scope()
+        self.validate_tree_parent_refs_in_import_scope(live_state)
     }
 
     /// Reject the tree `Create`/`Move` ops inserted since the open import rollback scope
     /// began whose parent node was not created within the op's causal history, and the
-    /// `Delete` ops whose target was not.
+    /// `Delete` ops whose target was not. Also reject placements under the target
+    /// or one of its descendants at the time of the operation.
     ///
     /// Honest peers only create under, or move into, nodes they can see, and a node's id
     /// is the id of the op that created it. The state applies imported ops on the fast
@@ -1975,36 +2250,177 @@ impl OpLog {
     /// locks. The rule looks only at the op's own causal history, never at the importing
     /// doc's current state, so every peer decides the same way on every import path.
     /// See `context/tree-parent-validation.md`.
-    pub(crate) fn validate_tree_parent_refs_in_import_scope(&mut self) -> Result<(), LoroError> {
+    pub(crate) fn validate_tree_parent_refs_in_import_scope(
+        &mut self,
+        live_state: Option<(&mut DocState, &VersionVector)>,
+    ) -> Result<(), LoroError> {
         let Some(rollback) = self.import_rollback.as_mut() else {
             return Ok(());
         };
         let refs = std::mem::take(&mut rollback.tree_parent_refs);
+        // The live state stands for the history before this scope only when it is
+        // exactly at the scope's start version.
+        let start_vv = rollback.start_vv.clone();
+        let live_state = live_state.filter(|(_, vv)| **vv == *start_vv);
+        let mut overlay = live_state.map(|(state, vv)| LiveTreeOverlay {
+            state,
+            vv,
+            trees: FxHashMap::default(),
+        });
         // What a parent id resolves to does not depend on the op that names it.
         let mut parents: FxHashMap<TreeID, Option<ResolvedTreeParent>> = FxHashMap::default();
+        // Nodes an op recorded earlier in this scope creates, moves or deletes.
+        let mut touched: FxHashSet<(ContainerIdx, TreeID)> = FxHashSet::default();
+        // Parents set by the earlier ops of the change being validated, and that change.
+        let mut in_change: FxHashMap<(ContainerIdx, TreeID), TreeParentId> = FxHashMap::default();
+        let mut current_change = None;
         for r in refs {
-            let parent = *parents
-                .entry(r.parent)
-                .or_insert_with(|| self.resolve_tree_parent(r.parent));
-            if !self.is_visible_tree_parent(&r, parent)?
-                && !self.is_visible_tree_parent_by_target(&r)?
-            {
-                let role = if r.is_delete {
-                    "deletes node"
-                } else {
-                    "names parent"
-                };
-                return Err(LoroError::DecodeError(
-                    format!(
-                        "Tree op {} {role} {}, which is not in the tree's causal history",
-                        r.op_id, r.parent
-                    )
-                    .into_boxed_str(),
-                ));
+            if current_change != Some((r.op_id.peer, r.change_start)) {
+                current_change = Some((r.op_id.peer, r.change_start));
+                in_change.clear();
             }
+            if r.check_exists {
+                let parent = *parents
+                    .entry(r.parent)
+                    .or_insert_with(|| self.resolve_tree_parent(r.parent));
+                if !self.is_visible_tree_parent(&r, parent)?
+                    && !self.is_visible_tree_parent_by_target(&r)?
+                {
+                    let role = if r.is_delete {
+                        "deletes node"
+                    } else {
+                        "names parent"
+                    };
+                    return Err(LoroError::DecodeError(
+                        format!(
+                            "Tree op {} {role} {}, which is not in the tree's causal history",
+                            r.op_id, r.parent
+                        )
+                        .into_boxed_str(),
+                    ));
+                }
+            }
+            // A `Create` whose target is its own op id is usually a new node, but
+            // history from before loro-dev/loro#468 can hold a node with that id made
+            // by another op, children included. Only skip its cycle check when the
+            // node is provably absent before the op: not in the live tree at the
+            // scope's start version, and not touched by an earlier imported op.
+            let known_new = r.is_fresh_create
+                && matches!(r.new_parent, TreeParentId::Node(_))
+                && !touched.contains(&(r.container, r.target))
+                && overlay
+                    .as_mut()
+                    .is_some_and(|o| o.lacks_node(r.container, &r.target));
+            touched.insert((r.container, r.target));
+            // A change's ops come after everything in its deps in replay order, and
+            // its earlier ops were each checked effective, so a parent an earlier op
+            // of this change set is that node's parent as of this op. A walk through
+            // such parents that ends at the root or the deleted root proves there is
+            // no cycle, whatever the target's id; one that meets the target proves
+            // one. Anything else is left to `validate_tree_edge`.
+            let mut no_cycle = known_new;
+            if let (TreeParentId::Node(parent), false) = (r.new_parent, known_new) {
+                match walk_parents_set_in_change(&in_change, r.container, parent, r.target) {
+                    Some(true) => return Err(tree_cycle_err(r.op_id)),
+                    Some(false) => no_cycle = true,
+                    None => {}
+                }
+            }
+            self.validate_tree_edge(&r, no_cycle, overlay.as_mut())?;
+            in_change.insert((r.container, r.target), r.new_parent);
         }
 
         Ok(())
+    }
+
+    /// Reject `r` if it places its target under itself or one of its descendants in
+    /// the tree as of the op (its causal deps plus its author's earlier ops), and
+    /// replay it into `overlay` while that tree's overlay still describes that version.
+    fn validate_tree_edge(
+        &self,
+        r: &TreeParentRef,
+        no_cycle: bool,
+        overlay: Option<&mut LiveTreeOverlay<'_>>,
+    ) -> Result<(), LoroError> {
+        // `no_cycle`: the caller proved the edge safe (a node that did not exist before
+        // the op has no descendants to close a cycle with, or a walk through parents
+        // set earlier in the change). The op is still replayed into the overlay.
+        let edge = match r.new_parent {
+            // A delete's `new_parent` is `Deleted`, so only `Create`/`Move` get here.
+            TreeParentId::Node(parent) if !(no_cycle && parent != r.target) => Some(parent),
+            _ => None,
+        };
+        let cycle_err = || tree_cycle_err(r.op_id);
+        if edge == Some(r.target) {
+            return Err(cycle_err());
+        }
+        let mut overlay = overlay.filter(|o| o.is_open(r.container));
+        if edge.is_none() && overlay.is_none() {
+            return Ok(());
+        }
+        // Most ops of a change follow the previous one in the same DAG node; they need
+        // neither the DAG lookup nor a version comparison. The shallow-root check is
+        // not needed either: the chain starts at the live version, which covers it.
+        if let Some(cyclic) = overlay.as_mut().and_then(|o| o.continue_run(r, edge)) {
+            return if cyclic { Err(cycle_err()) } else { Ok(()) };
+        }
+        let node = self
+            .dag
+            .try_get(r.op_id)?
+            .ok_or(LoroError::FrontiersNotFound(r.op_id))?;
+        if let Some(cyclic) = overlay.as_mut().and_then(|o| o.extend_live(r, edge, &node)) {
+            return if cyclic { Err(cycle_err()) } else { Ok(()) };
+        }
+        // The DAG node's dependencies plus the author's prefix include earlier ops
+        // of this change and exclude concurrent moves already on this replica.
+        let mut before = self.dag.try_ensure_vv_for(&node)?.to_vv();
+        before.set_end(r.op_id);
+        if edge.is_some()
+            && !self
+                .dag
+                .shallow_since_vv()
+                .iter()
+                .all(|(peer, end)| before.get(peer).copied().unwrap_or(0) >= *end)
+        {
+            return Err(LoroError::ImportUpdatesThatDependsOnOutdatedVersion);
+        }
+        // Fast path: while the imported ops of this tree extend the live state in one
+        // causal chain, the live `TreeState` plus the earlier imported ops is exactly
+        // the author's tree, so the check walks it in `O(depth)` without building the
+        // tree history index.
+        if let Some(overlay) = overlay {
+            if let Some(cyclic) = overlay.check_and_apply(r, edge, &before, &node) {
+                return if cyclic { Err(cycle_err()) } else { Ok(()) };
+            }
+        }
+        let Some(parent) = edge else {
+            return Ok(());
+        };
+        if self.is_tree_edge_cyclic_in_history(r, parent, &node, &before)? {
+            return Err(cycle_err());
+        }
+        Ok(())
+    }
+
+    fn is_tree_edge_cyclic_in_history(
+        &self,
+        r: &TreeParentRef,
+        parent: TreeID,
+        node: &AppDagNode,
+        before: &VersionVector,
+    ) -> Result<bool, LoroError> {
+        let (container, op_id, child) = (r.container, r.op_id, r.target);
+        self.with_history_cache(|h| -> Result<_, LoroError> {
+            let importing = h.ensure_importing_caches_exist();
+            self.check_history_parsable()?;
+            let tree = importing
+                .get(&container)
+                .ok_or_else(|| LoroError::DecodeError("Missing tree operation history".into()))?;
+            let cache = tree.checkout(self, before, || {
+                node.lamport + (op_id.counter - node.cnt) as Lamport
+            });
+            Ok(cache.is_ancestor_of(&child, &TreeParentId::Node(parent)))
+        })
     }
 
     /// The op that has the id of tree node `parent`, if it is an op on that node.
@@ -2042,12 +2458,12 @@ impl OpLog {
     /// history of `r.op_id`. Covers nodes whose `Create` with their id is not in this
     /// doc's history: builds before loro-dev/loro#468 let `apply_diff` and undo
     /// re-create a node they had never seen under the diff's id, by an op with another
-    /// id. Only reached when the lookup by id fails, so a valid import does not pay for
-    /// the tree op index this builds on first use.
+    /// id. Only reached when the lookup by id fails, so ordinary parent references
+    /// avoid scanning all tree ops for a matching target.
     fn is_visible_tree_parent_by_target(&self, r: &TreeParentRef) -> Result<bool, LoroError> {
         let candidates: Vec<ID> = self.with_history_cache(|h| {
-            let mark = h.ensure_importing_caches_exist();
-            h.get_tree(&r.container, mark)
+            h.ensure_importing_caches_exist()
+                .get(&r.container)
                 .map(|group| {
                     group
                         .ops()
@@ -2245,10 +2661,9 @@ impl OpLog {
 
     #[inline]
     pub fn compact_change_store(&mut self) {
-        self.change_store
-            .flush_and_compact(self.dag.vv(), self.dag.frontiers());
-        if !self.has_import_rollback() {
-            self.change_store.compact_parsed_blocks();
+        if !self.has_import_rollback() && !self.dag.has_pending_txn() {
+            self.change_store
+                .flush_and_compact_cache(self.dag.vv(), self.dag.frontiers(), true);
         }
     }
 
@@ -2260,6 +2675,14 @@ impl OpLog {
     pub fn encode_change_store(&self) -> bytes::Bytes {
         self.change_store
             .encode_all(self.dag.vv(), self.dag.frontiers())
+    }
+
+    pub(crate) fn encode_change_store_segments(&self) -> Vec<crate::kv_store::SnapshotSlice> {
+        self.change_store.encode_segments(
+            self.dag.vv(),
+            self.dag.frontiers(),
+            !self.has_import_rollback() && !self.dag.has_pending_txn(),
+        )
     }
 
     pub fn check_dag_correctness(&self) {
@@ -2387,6 +2810,267 @@ pub(crate) fn local_op_to_remote(arena: &SharedArena, op: &crate::op::Op) -> Rem
 
 pub(crate) fn get_timestamp_now_txn() -> Timestamp {
     (get_sys_timestamp() as Timestamp + 500) / 1000
+}
+
+#[cfg(test)]
+mod tree_edge_tests {
+    use super::*;
+    use crate::{handler::HandlerTrait, LoroDoc};
+
+    #[test]
+    fn validate_parent_at_each_operation_in_one_change() {
+        let doc = LoroDoc::new_auto_commit();
+        let tree = doc.get_tree("tree");
+        let top = tree.create(TreeParentId::Root).unwrap();
+        let middle = tree.create(top.into()).unwrap();
+        let bottom = tree.create(middle.into()).unwrap();
+        let marker = tree.create(TreeParentId::Root).unwrap();
+        tree.mov(middle, TreeParentId::Root).unwrap();
+        let after = tree.create(TreeParentId::Root).unwrap();
+        doc.commit_then_renew();
+
+        // Probe the import journal against two prefixes of this valid history.
+        let check_parent = |op_id| {
+            let mut oplog = doc.oplog().lock();
+            let mut state = doc.app_state().lock();
+            oplog.begin_import_rollback();
+            oplog
+                .import_rollback
+                .as_mut()
+                .unwrap()
+                .tree_parent_refs
+                .push(TreeParentRef {
+                    container: tree.idx(),
+                    op_id,
+                    parent: bottom,
+                    target: top,
+                    change_start: op_id.counter,
+                    new_parent: TreeParentId::Node(bottom),
+                    is_delete: false,
+                    is_fresh_create: false,
+                    check_exists: false,
+                });
+            let result = oplog.validate_op_refs_in_import_scope();
+            oplog.rollback_import(&mut state);
+            result
+        };
+        assert!(matches!(
+            check_parent(marker.id()),
+            Err(LoroError::DecodeError(message)) if message.contains("parent cycle")
+        ));
+        check_parent(after.id()).unwrap();
+    }
+
+    /// A doc with only map history imports its first tree: the live state holds no
+    /// tree, so the checks walk the parents the change itself set, without building
+    /// the tree history index; a cycle among them is still rejected.
+    #[test]
+    fn first_tree_in_a_non_empty_doc_is_checked_within_its_change() {
+        let source = LoroDoc::new_auto_commit();
+        source.set_peer_id(1).unwrap();
+        for i in 0..500 {
+            source.get_map("m").insert("k", i).unwrap();
+        }
+        source.commit_then_renew();
+        let snapshot = source.export(crate::loro::ExportMode::Snapshot).unwrap();
+        let from = source.oplog_vv();
+        let tree = source.get_tree("tree");
+        let root = tree.create(TreeParentId::Root).unwrap();
+        let child = tree.create(root.into()).unwrap();
+        let other = tree.create(TreeParentId::Root).unwrap();
+        tree.mov(other, child.into()).unwrap();
+        tree.create(other.into()).unwrap();
+        source.commit_then_renew();
+        let update = source
+            .export(crate::loro::ExportMode::updates(&from))
+            .unwrap();
+        let no_index = |doc: &LoroDoc| {
+            assert!(!doc
+                .oplog()
+                .lock()
+                .with_history_cache(|h| h.has_importing_caches()));
+        };
+
+        let replica = LoroDoc::new_auto_commit();
+        replica.import(&snapshot).unwrap();
+        let _sub = replica.subscribe_root(std::sync::Arc::new(|_| {}));
+        replica.import(&update).unwrap();
+        no_index(&replica);
+        assert_eq!(replica.get_deep_value(), source.get_deep_value());
+
+        // Forged: `a` at the root, `b` under `a`, then `a` under `b`.
+        let start = from.get(&1).copied().unwrap();
+        let op = |i: i32, content: serde_json::Value| {
+            serde_json::json!({"container": "cid:root-tree:Tree", "counter": start + i,
+                "content": content})
+        };
+        let (a, b) = (format!("{start}@0"), format!("{}@0", start + 1));
+        let json = serde_json::json!({
+            "schema_version": 1, "start_version": {}, "peers": ["1"],
+            "changes": [{"id": format!("{start}@0"), "timestamp": 0,
+                "deps": [format!("{}@0", start - 1)], "lamport": start, "msg": null,
+                "ops": [
+                    op(0, serde_json::json!({"type": "create", "target": a, "parent": null,
+                        "fractional_index": "80"})),
+                    op(1, serde_json::json!({"type": "create", "target": b, "parent": a,
+                        "fractional_index": "80"})),
+                    op(2, serde_json::json!({"type": "move", "target": a, "parent": b,
+                        "fractional_index": "80"})),
+                ]}],
+        })
+        .to_string();
+        let replica = LoroDoc::new_auto_commit();
+        replica.import(&snapshot).unwrap();
+        let before = replica.get_deep_value();
+        let err = replica.import_json_updates(json).unwrap_err();
+        assert!(matches!(err, LoroError::DecodeError(m) if m.contains("parent cycle")));
+        no_index(&replica);
+        assert_eq!(replica.get_deep_value(), before);
+    }
+
+    fn tree_doc_with_unrelated_history(peer: u64) -> LoroDoc {
+        let doc = LoroDoc::new_auto_commit();
+        doc.set_peer_id(peer).unwrap();
+        let map = doc.get_map("m");
+        for i in 0..2_000 {
+            map.insert("k", i).unwrap();
+            if i % 100 == 0 {
+                doc.commit_then_renew();
+            }
+        }
+        let tree = doc.get_tree("tree");
+        let a = tree.create(TreeParentId::Root).unwrap();
+        tree.create(a.into()).unwrap();
+        tree.create(TreeParentId::Root).unwrap();
+        doc.commit_then_renew();
+        doc
+    }
+
+    fn import_without_index(
+        replica: &LoroDoc,
+        source: &LoroDoc,
+        edit: impl FnOnce(&crate::TreeHandler),
+    ) -> Result<(), LoroError> {
+        let from = source.oplog_vv();
+        edit(&source.get_tree("tree"));
+        source.commit_then_renew();
+        let update = source
+            .export(crate::loro::ExportMode::updates(&from))
+            .unwrap();
+        let result = replica.import(&update).map(|_| ());
+        assert!(
+            !replica
+                .oplog()
+                .lock()
+                .with_history_cache(|h| h.has_importing_caches()),
+            "a sequential tree import must not build the tree history index"
+        );
+        result
+    }
+
+    /// A change that creates a root folder, moves existing nodes into it and around
+    /// it, deletes one and moves a node to the root is checked against the live
+    /// state plus its earlier ops, without building the tree history index. A cycle
+    /// among those ops is still rejected on that path.
+    #[test]
+    fn sequential_tree_import_checks_cycles_on_live_state() {
+        let source = tree_doc_with_unrelated_history(1);
+        let replica = LoroDoc::new_auto_commit();
+        replica
+            .import(&source.export(crate::loro::ExportMode::Snapshot).unwrap())
+            .unwrap();
+        let _sub = replica.subscribe_root(std::sync::Arc::new(|_| {}));
+        replica.get_tree("tree").get_value();
+        let roots = source.get_tree("tree").roots();
+        let (a, c) = (roots[0], roots[1]);
+        let b = source.get_tree("tree").children(&a.into()).unwrap()[0];
+
+        import_without_index(&replica, &source, |tree| {
+            let folder = tree.create(TreeParentId::Root).unwrap();
+            tree.mov(a, folder.into()).unwrap();
+            tree.mov(c, b.into()).unwrap();
+            tree.mov(b, TreeParentId::Root).unwrap();
+            // Valid only because `b` left `a`'s subtree in this change.
+            tree.mov(a, c.into()).unwrap();
+            tree.delete(folder).unwrap();
+        })
+        .unwrap();
+        assert_eq!(
+            replica.get_deep_value(),
+            source.get_deep_value(),
+            "the replica follows the source"
+        );
+    }
+
+    /// One forged change by peer 1 on top of `top (0) -> middle (1) -> bottom (2)`:
+    /// `bottom` to the root, `top` under `bottom` (valid now), then `bottom` under
+    /// `middle`, a cycle only through the second op (`middle` -> `top` -> `bottom`).
+    /// The live-state path rejects it without building the tree history index, and
+    /// accepts the change without its last op.
+    #[test]
+    fn cycle_through_an_earlier_op_of_the_change_is_rejected_on_live_state() {
+        let source = LoroDoc::new_auto_commit();
+        source.set_peer_id(1).unwrap();
+        let tree = source.get_tree("tree");
+        let top = tree.create(TreeParentId::Root).unwrap();
+        let middle = tree.create(top.into()).unwrap();
+        tree.create(middle.into()).unwrap();
+        source.commit_then_renew();
+        let snapshot = source.export(crate::loro::ExportMode::Snapshot).unwrap();
+        let change = |moves: &[(u32, Option<u32>)]| {
+            let ops: Vec<_> = moves
+                .iter()
+                .enumerate()
+                .map(|(i, (target, parent))| {
+                    serde_json::json!({
+                        "container": "cid:root-tree:Tree",
+                        "counter": 3 + i,
+                        "content": {"type": "move", "target": format!("{target}@0"),
+                            "parent": parent.map(|p| format!("{p}@0")),
+                            "fractional_index": "80"},
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "schema_version": 1, "start_version": {}, "peers": ["1"],
+                "changes": [{"id": "3@0", "timestamp": 0, "deps": ["2@0"], "lamport": 3,
+                    "msg": null, "ops": ops}],
+            })
+            .to_string()
+        };
+        let replica = || {
+            let doc = LoroDoc::new_auto_commit();
+            doc.import(&snapshot).unwrap();
+            doc
+        };
+        let no_index = |doc: &LoroDoc| {
+            assert!(!doc
+                .oplog()
+                .lock()
+                .with_history_cache(|h| h.has_importing_caches()));
+        };
+
+        let doc = replica();
+        let _sub = doc.subscribe_root(std::sync::Arc::new(|_| {}));
+        let before = doc.get_deep_value();
+        let err = doc
+            .import_json_updates(change(&[(2, None), (0, Some(2)), (2, Some(1))]))
+            .unwrap_err();
+        assert!(matches!(err, LoroError::DecodeError(m) if m.contains("parent cycle")));
+        no_index(&doc);
+        assert_eq!(doc.get_deep_value(), before);
+
+        let doc = replica();
+        let _sub = doc.subscribe_root(std::sync::Arc::new(|_| {}));
+        doc.import_json_updates(change(&[(2, None), (0, Some(2))]))
+            .unwrap();
+        no_index(&doc);
+        let tree = doc.get_tree("tree");
+        assert_eq!(
+            tree.get_node_parent(&top),
+            Some(TreeParentId::Node(TreeID::new(1, 2)))
+        );
+    }
 }
 
 #[cfg(test)]

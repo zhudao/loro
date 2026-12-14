@@ -24,7 +24,7 @@ If an agent asks "how does Loro encoding work?", start here:
   `ExportMode`, `EncodeMode`, `parse_header_and_body`, `encode_with`,
   `decode_oplog_changes`, `decode_snapshot`, `decode_import_blob_meta`.
 - [crates/loro-internal/src/loro.rs](../crates/loro-internal/src/loro.rs):
-  `LoroDoc::_import_with` chooses snapshot-vs-updates application behavior.
+  `LoroDoc::import_without_emitting_input` chooses snapshot-vs-updates application behavior.
 - [crates/loro-internal/src/encoding/fast_snapshot.rs](../crates/loro-internal/src/encoding/fast_snapshot.rs):
   `Snapshot`, `encode_snapshot_inner`, `decode_snapshot_inner`, `encode_updates`,
   `decode_updates`.
@@ -110,10 +110,15 @@ crate version themselves. Regressions: `test_from_snapshot_bytes` in
 
 `decode_snapshot_inner` only initializes directly when importing into an empty
 document. If a snapshot is imported into a non-empty document,
-`LoroDoc::_import_with` routes through decoded oplog changes instead. Failed
+`LoroDoc::import_without_emitting_input` routes through decoded oplog changes instead. Failed
 direct snapshot import must reset both state and oplog.
-“Empty” here means no applied DAG history and snapshot-compatible state; parked
-changes alone do not rule out initialization. `LoroDoc::init_snapshot_preserving_pending`
+“Empty” here means an attached doc with no applied DAG history and snapshot-compatible
+state. Parked changes alone do not rule out initialization. Acquiring empty root
+handles is fine. Once an export persists them or an import restores them,
+`InnerStore::can_import_snapshot` refuses to replace a nonempty KV store.
+The direct state decoder requires an empty store even when the VV is empty.
+Use a fresh doc for bootstrap or supply full history to merge into that store.
+`LoroDoc::init_snapshot_preserving_pending_with`
 takes the original parking set aside, loads both snapshot state and history, then
 imports its claimed spans through the ordinary known-id, dependency, reference and
 state validation paths. Each id uses its original claimant, so overlaps previously
@@ -139,28 +144,89 @@ re-applied to a mirror, and subsequent edit/export/replay) and the `pending_snap
 tests in `crates/loro-internal/src/tests/import_atomicity.rs` (lazy state, rollback,
 corrupt snapshots, conflicting ids, pruned deps and JSON-lossy duplicate claims).
 
+On the history-only path, `ChangeStore::decode_snapshot_for_updates` checks
+that the receiver’s applied version vector covers the omitted prefix from
+`BatchDecodeInfo::start_version` before merging blocks (#1040).
+Bootstrap installs this prefix as `shallow_since_vv`. The root operation itself is retained.
+The receiver may have concurrent edits and need not have that root operation.
+If the prefix is missing, return `ImportUpdatesThatDependsOnOutdatedVersion`
+before changing history or parking anything. A [batch](import-batch-atomicity.md)
+defers that check until other blobs have had a chance to supply the prefix.
+
+The same error can also mean that the **receiver** already trimmed a dependency.
+`fast_snapshot::decode_oplog` identifies a shallow snapshot by its root section,
+including snapshots with an empty prefix. After known operations are trimmed,
+`decode_snapshot_for_updates` checks the remaining dependencies against the
+receiver's shallow root in the temporary arena. Reject the entire shallow
+snapshot if a new branch depends on trimmed history. Otherwise a valid branch
+could apply while descendants of the rejected branch remain pending. Ordinary
+updates keep their existing partial-success behavior.
+
+Previously this path discarded the incoming start version.
+`import_changes_to_oplog` checked only the receiver's shallow cut and could
+not resolve the root's Lamport. `import_unknown_lamport_pending_changes`
+then parked the root. The returned range identified the blocked op, while
+the dependency it needed was absent from the snapshot. Independent heads
+can produce an empty cut, but multiple heads sharing a prefix can also trim
+history. See `crates/loro/tests/shallow_snapshot_concurrency.rs`.
+
 The non-empty path compares byte-identical known blocks without parsing them;
 unmatched incoming blocks use a temporary arena, and only checked new suffixes
 are moved into the document arena. This changes no on-wire format. See
 [import-peer-id-reuse.md](import-peer-id-reuse.md) for the semantic fallback and
 [arena-parent-links.md](arena-parent-links.md) for converted-op parent links.
 
-In release builds, `ChangeStore::import_all` (`change_store.rs`) validates
-`frontiers` via `validate_frontiers_and_head_summary` +
-`decode_lamport_and_timestamp_at` (`block_encode.rs`, `block_meta_encode.rs`)
-instead of calling `get_change` on each frontier ID. Only the `EncodedBlock`
-header and `change_meta` timestamp delta-of-delta column are read (with a
-single sequential SSTable cursor scan when `frontiers.len() >= 64` and all
-counters start at `0`), leaving `mem_parsed_kv` empty and `SharedArena`
-untouched while returning `(next_lamport, max_timestamp)` in `BatchDecodeInfo`.
+### What is checked before a snapshot becomes readable
+
+Verified against code 2026-12-13. For #1392, checking only the checksums left
+several failures for the first infallible read. Changing read signatures would
+break callers. A separate checked constructor would leave existing callers
+exposed. The default path checks the structures needed to dispatch those reads
+and leaves the contents lazy.
+
+- `MemKvStore::import_all` and paged import validate the table before installing
+  it. Normal blocks are decoded one at a time, including offsets, key prefixes,
+  ordering and agreement with the index. This adds work proportional to the
+  normal blocks even when the application reads only a few keys. Validation
+  does not fill the block cache. For a large single value, raw bytes and standard
+  independent LZ4 frames can be checked without allocating the decoded value.
+  Other frame types use the ordinary decoder.
+- State stores use `check_state_entry` to parse the container ID and require
+  the same type in the key and the wrapper's first byte. This protects both
+  map decoding and the tree meta walk. Empty values are tombstones. The
+  reserved frontiers key is metadata. This check does not decode the rest
+  of a wrapper or verify its parent graph.
+- `ChangeStore::import_all` compares the version vector with the frontier
+  counters and checks the last retained block range for every peer. A peer
+  entirely below a shallow cut has no retained block to read. The shared
+  `HeaderColumnCursor::read_lengths` rejects empty changes, including the last
+  one whose length is implicit. A separate guard in `AppDag::compute_vv_dfs`
+  rejects an edge to an active ancestor. A pending sibling or a completed
+  shared dependency is valid.
+- The checks apply to tables that are consumed. Import into a nonempty doc
+  can use only the history. Import success does not certify all lazy state
+  payloads or change bodies. The explicit unchecked KV path is for trusted
+  bytes only.
+
+Run `cargo test -p loro --test snapshot_validation` for the seven examples,
+atomic retry and batch import. `cargo test -p loro-internal --lib ensure_vv_for`
+covers cycles and shared dependencies directly.
+
+`ChangeStore::import_all` calls `validate_frontiers_and_head_summary` in
+`change_store.rs`. It visits retained peer ends in SSTable key order. For
+each end, `MemKvStore::get_le` seeks to the candidate block via the index.
+Opening a two-ended range iterator for every peer would also read the first
+block each time, even when that block contains an unrelated large value.
+The header supplies the counter range. Only frontier peers need
+`decode_lamport_and_timestamp_at` to read the `change_meta` timestamp column.
+This leaves `mem_parsed_kv` empty and `SharedArena` untouched while returning
+`(next_lamport, max_timestamp)` in `BatchDecodeInfo`.
 `AppDag` (`loro_dag.rs`) caches `(head_next_lamport, head_max_timestamp)` at
 the current frontiers and updates them incrementally across local transactions,
 remote imports, merged commits (`ChangeStore::insert_change*` returns the
 stored timestamp), and import rollbacks so subsequent `Transaction` creation
-stays $O(1)$ without loading cold DAG nodes or change blocks. (Note: `#[cfg(test)]`
-inside `loro-internal` still parses each peer's last block in `import_all`;
-integration tests in `crates/loro/tests/hot_path_regressions.rs` exercise the
-release behavior.)
+stays $O(1)$ without loading cold DAG nodes or change blocks. See
+`crates/loro/tests/hot_path_regressions.rs`.
 
 Default snapshot export does not walk the alive-container graph. It relies on a
 write-time invariant: every container brought alive by an applied op or diff
@@ -170,8 +236,8 @@ gets a store entry when the reference is applied
 diffs — this covers empty children that have no ops of their own and therefore
 no diff, plus tree `Create` meta maps). Full export is then `flush` + KV export:
 byte-faithful, never decodes lazy wrappers, and never materializes state, so a
-malformed imported entry round-trips instead of erroring (validation happens
-where the wrapper is actually read). Ensured-but-empty mergeable children are
+malformed payload beyond the type byte may still round-trip before the
+wrapper is read. Ensured-but-empty mergeable children are
 deliberately NOT materialized — the parent map's marker is their single source
 of truth and `has_container` must stop resolving them when the marker is
 removed (`loro_get_container_for_deleted_mergeable_children`).
@@ -732,6 +798,22 @@ patched in after the block's value buffer is filled is checked after the
 patch. `visit_text_insert_block` (the known-history reader) already had the
 text check. Test: `cargo test -p loro --test import_text_insert_length`.
 
+## Decoded size is bounded by the declared ranges
+
+Verified against code 2026-12-13. The op and delete-id columns of a change
+block are run-length encoded, so a few bytes can declare many entries.
+`decode_block` reads both lazily and requires that every op has `len >= 1` and
+that the ops cover each change's counter range exactly: an op may not run past
+the end of its change, and the last op of the block must end at the block's
+counter end. So the ops decoded from a block never outnumber its counter range.
+`visit_text_insert_block` refuses zero-length ops too. In `loro-kv-store`,
+`NormalBlock::decode_slice` caps output at `MAX_NORMAL_BLOCK_DECODED_LEN` (196,607 bytes),
+the largest block its own checks accept. A large-value block holds one value of
+any size, so it has no such limit. The counter range itself can still be large
+(up to `i32::MAX`); a decode budget for imports would bound that. Tests:
+`cargo test -p loro-internal --lib block_encode::test`
+and `cargo test -p loro-kv-store block::tests`.
+
 ## Validation Shortcuts
 
 - Binary malformed input or rollback: `cargo test -p loro-internal import_atomicity`
@@ -745,7 +827,7 @@ text check. Test: `cargo test -p loro --test import_text_insert_length`.
 
 ## Common Misconceptions
 
-- "Outdated modes are still supported because `LoroDoc::_import_with` branches on
+- "Outdated modes are still supported because `LoroDoc::import_without_emitting_input` branches on
   them." They are detected, then route to decode paths that return unsupported.
 - "`outdated_encode_reordered.rs` is dead." It is legacy-named but still contains
   active op/value helpers.

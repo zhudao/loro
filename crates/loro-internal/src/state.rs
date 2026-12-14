@@ -294,7 +294,6 @@ pub enum ContainerShallowValue {
     ColdPostcard(ColdPostcard),
 }
 
-#[cfg(feature = "low-memory")]
 #[derive(Debug)]
 pub enum SnapshotValue<'block, 'reader> {
     Text(&'block str),
@@ -305,20 +304,18 @@ pub enum SnapshotValue<'block, 'reader> {
 
 /// Cached reads track dirty wrappers, including reads of a single container.
 /// Only an incremental read can omit values already rendered by the caller.
-#[cfg(feature = "low-memory")]
 pub enum SnapshotRead<'a> {
     Document,
     Container,
     Cached,
     Incremental {
-        previous: &'a crate::kv_store::ReadRevision,
+        previous: &'a crate::kv_store::ReadCursor,
         /// Runs under the state lock. Never call user code here. A positive
         /// answer promises the caller will not request this value again.
         already_rendered: &'a dyn Fn(&ContainerID, &Arc<()>) -> bool,
     },
 }
 
-#[cfg(feature = "low-memory")]
 impl std::fmt::Debug for SnapshotRead<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -330,19 +327,27 @@ impl std::fmt::Debug for SnapshotRead<'_> {
     }
 }
 
+/// A dirty container captured in [`SnapshotReader::overlay`]. By construction,
+/// an omitted value (`AlreadyRendered`) always carries its read stamp.
+pub(crate) enum OverlayEntry {
+    Value {
+        value: ContainerShallowValue,
+        stamp: Option<Arc<()>>,
+    },
+    AlreadyRendered(Arc<()>),
+}
+
 /// A read-only view of state at one point in time. Any callbacks run after
 /// releasing both the state lock and the local clone's KV lock.
-#[cfg(feature = "low-memory")]
 pub struct SnapshotReader {
     epoch: Option<crate::kv_store::ReadRevision>,
     kv: crate::utils::kv_wrapper::KvWrapper,
-    overlay: FxHashMap<ContainerID, (Option<ContainerShallowValue>, Option<Arc<()>>)>,
+    overlay: FxHashMap<ContainerID, OverlayEntry>,
     arena: SharedArena,
     config: Configure,
     peer: PeerID,
 }
 
-#[cfg(feature = "low-memory")]
 impl std::fmt::Debug for SnapshotReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SnapshotReader")
@@ -351,27 +356,31 @@ impl std::fmt::Debug for SnapshotReader {
     }
 }
 
-#[cfg(feature = "low-memory")]
 impl SnapshotReader {
-    pub fn epoch(&self) -> Option<crate::kv_store::ReadRevision> {
-        self.epoch.clone()
+    pub fn epoch(&self) -> Option<&crate::kv_store::ReadRevision> {
+        self.epoch.as_ref()
     }
     /// Each stamp remains identical only while the overlay is unmodified.
     pub fn stamped_overrides(&self) -> impl Iterator<Item = (&ContainerID, &Arc<()>)> {
-        self.overlay
-            .iter()
-            .filter_map(|(id, (_, stamp))| stamp.as_ref().map(|s| (id, s)))
+        self.overlay.iter().filter_map(|(id, entry)| match entry {
+            OverlayEntry::Value { stamp: Some(s), .. } | OverlayEntry::AlreadyRendered(s) => {
+                Some((id, s))
+            }
+            OverlayEntry::Value { stamp: None, .. } => None,
+        })
     }
     pub fn with_value<'reader, R>(
         &'reader self,
         id: &ContainerID,
         visit: impl FnOnce(SnapshotValue<'_, 'reader>) -> R,
     ) -> LoroResult<R> {
-        if let Some((id, (shallow, _))) = self.overlay.get_key_value(id) {
-            let shallow = shallow.as_ref().ok_or_else(|| {
-                LoroError::internal("snapshot requested an already rendered override")
-            })?;
-            return Ok(visit(SnapshotValue::Overlay(id, shallow)));
+        if let Some((id, entry)) = self.overlay.get_key_value(id) {
+            return match entry {
+                OverlayEntry::Value { value, .. } => Ok(visit(SnapshotValue::Overlay(id, value))),
+                OverlayEntry::AlreadyRendered(_) => Err(LoroError::internal(
+                    "snapshot requested an already rendered override",
+                )),
+            };
         }
         let Some(bytes) = self.kv.get(&id.to_bytes()) else {
             return Ok(visit(SnapshotValue::Container(
@@ -1811,10 +1820,34 @@ impl DocState {
         self.in_txn = false;
     }
 
-    /// Undo [`Self::abort_txn`] for a transaction that goes on
-    /// (`LoroDoc::rollback_apply_diff_scope`).
-    pub(crate) fn resume_txn(&mut self) {
-        self.in_txn = true;
+    /// Apply a rollback checkout diff while temporarily suspending `in_txn` and
+    /// detaching `event_recorder` under an RAII guard, so unwinding never leaves
+    /// `in_txn == false` or loses subscribers.
+    pub(crate) fn apply_rollback_checkout_diff(
+        &mut self,
+        diff: InternalDocDiff<'static>,
+        diff_mode: DiffMode,
+    ) -> LoroResult<()> {
+        struct TxnSuspendGuard<'a> {
+            state: &'a mut DocState,
+            recorder: Option<EventRecorder>,
+        }
+        impl Drop for TxnSuspendGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(recorder) = self.recorder.take() {
+                    self.state.restore_event_recorder(recorder);
+                }
+                self.state.in_txn = true;
+            }
+        }
+        debug_assert!(self.in_txn);
+        self.in_txn = false;
+        let recorder = Some(self.take_event_recorder());
+        let guard = TxnSuspendGuard {
+            state: self,
+            recorder,
+        };
+        guard.state.apply_diff(diff, diff_mode)
     }
 
     pub fn iter_and_decode_all(&mut self) -> impl Iterator<Item = &mut State> {
@@ -2405,7 +2438,6 @@ impl DocState {
             .unwrap_or_else(|| ContainerShallowValue::Value(idx.get_type().default_value())))
     }
 
-    #[cfg(feature = "low-memory")]
     pub fn snapshot_reader(
         &mut self,
         read: SnapshotRead<'_>,
@@ -2622,6 +2654,60 @@ impl DocState {
         LoroValue::List(ans.into())
     }
 
+    /// `idx` and every container nested in it, each once and parents before their
+    /// children: the children in each container's current state (for a tree, the
+    /// metadata maps of all its nodes, deleted ones too), and every stored mergeable
+    /// container whose id encodes a parent in the result, also when the parent map
+    /// no longer holds its marker (the key was overwritten or deleted).
+    ///
+    /// Not reached: the old child container of an overwritten or deleted normal map
+    /// value, and the deleted elements' children of a list.
+    pub(crate) fn container_and_descendants(&mut self, idx: ContainerIdx) -> Vec<ContainerIdx> {
+        // Only maps own mergeables, so a walk that visits no map skips the O(roots) scan.
+        let mut mergeables_by_parent: Option<FxHashMap<ContainerID, Vec<ContainerIdx>>> = None;
+        let mut seen = FxHashSet::default();
+        seen.insert(idx);
+        let mut ans = vec![idx];
+        let mut next = 0;
+        while next < ans.len() {
+            let current = ans[next];
+            next += 1;
+            let children = self
+                .store
+                .get_container(current)
+                .map(|state| state.get_child_containers())
+                .unwrap_or_default();
+            for child in children {
+                let child = self.arena.register_container(&child);
+                if seen.insert(child) {
+                    ans.push(child);
+                }
+            }
+            if current.get_type() == ContainerType::Map {
+                let id = self.arena.idx_to_id(current).unwrap();
+                let by_parent =
+                    mergeables_by_parent.get_or_insert_with(|| self.mergeables_by_parent());
+                for child in by_parent.remove(&id).unwrap_or_default() {
+                    if seen.insert(child) {
+                        ans.push(child);
+                    }
+                }
+            }
+        }
+        ans
+    }
+
+    fn mergeables_by_parent(&mut self) -> FxHashMap<ContainerID, Vec<ContainerIdx>> {
+        let mut ans: FxHashMap<ContainerID, Vec<ContainerIdx>> = FxHashMap::default();
+        for root in self.existing_retention_roots() {
+            let root_id = self.arena.idx_to_id(root).unwrap();
+            if let Some((parent_id, _, _)) = root_id.parse_mergeable() {
+                ans.entry(parent_id).or_default().push(root);
+            }
+        }
+        ans
+    }
+
     pub(crate) fn get_all_alive_containers(&mut self) -> LoroResult<FxHashSet<ContainerID>> {
         Ok(self
             .get_all_alive_container_indices()?
@@ -2641,6 +2727,21 @@ impl DocState {
         let flag = self.store.load_root_containers();
         self.arena
             .root_containers(flag)
+            .into_iter()
+            .filter(|idx| {
+                let id = self.arena.get_container_id(*idx).unwrap();
+                self.store.contains_id(&id)
+            })
+            .collect()
+    }
+
+    /// Top-level (non-mergeable) root containers that currently have a store
+    /// entry. Uses a root-only key scan (`load_root_containers`), so lazily
+    /// imported docs stay lazy.
+    pub(crate) fn existing_top_level_roots(&mut self) -> Vec<ContainerIdx> {
+        let flag = self.store.load_root_containers();
+        self.arena
+            .top_level_root_containers(flag)
             .into_iter()
             .filter(|idx| {
                 let id = self.arena.get_container_id(*idx).unwrap();

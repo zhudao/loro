@@ -607,6 +607,9 @@ impl LoroDoc {
         /// Import a batch of updates/snapshot.
         ///
         /// The data can be in arbitrary order. The import result will be the same.
+        /// A shallow snapshot can use history supplied by another blob in this batch.
+        /// If a snapshot fails to initialize a fresh document, the next snapshot
+        /// can still initialize it.
         /// Auto-commit: same as [`import`], this finalizes the current transaction first.
         ///
         /// # Partial success
@@ -881,8 +884,14 @@ impl LoroDoc {
         /// assert_eq!(a.get_deep_value(), b.get_deep_value());
         /// ```
         /// Pitfalls:
-        /// - Missing dependencies: check the returned [`ImportStatus`]. If `pending` is non-empty,
-        ///   fetch those missing ranges (e.g., using `export(ExportMode::updates(&doc.oplog_vv()))`) and re-import.
+        /// - For updates, [`ImportStatus::pending`] lists the buffered operations. Request
+        ///   updates from the sender using this doc's [`Self::oplog_vv`] to fill the gaps.
+        /// - Import a shallow snapshot into a fresh attached doc to initialize it.
+        ///   Persisted empty roots also count as stored state, even with zero operations.
+        /// - Merging a shallow snapshot returns [`LoroError::ImportUpdatesThatDependsOnOutdatedVersion`]
+        ///   if this doc lacks the omitted history or has itself trimmed a dependency
+        ///   of a new operation. In the former case, fetch the missing history and retry.
+        ///   In the latter, merge on a replica that retains the dependency.
         /// - Auto-commit: `import` finalizes the current transaction before applying incoming data.
         /// - Reused peer ids: when `bytes` differ from this doc's ops with the same ids, the
         ///   import returns [`LoroError::UsedOpID`] and changes nothing, even if it brings no
@@ -1079,7 +1088,8 @@ impl LoroDoc {
         ///
         /// This is empty if the doc is not shallow.
         ///
-        /// The ops included by the shallow history start frontiers are not in the doc.
+        /// The frontier ops themselves are retained. [`Self::shallow_since_vv`]
+        /// describes the operations omitted before them.
         pub fn shallow_since_frontiers(&self) -> Frontiers;
         /// Get the total number of operations in the `OpLog`
         pub fn len_ops(&self) -> usize;
@@ -1808,14 +1818,47 @@ impl LoroDoc {
         /// doc.commit();
         /// ```
         pub fn subscribe_pre_commit(&self, callback: PreCommitCallback) -> Subscription;
-        /// Delete all content from a root container and hide it from the document.
+        /// Delete the visible content of a root container and of every container nested
+        /// in it, and hide the root in this document. See
+        /// [`LoroDoc::try_delete_root_container`] for what is reached and what stays.
         ///
-        /// When a root container is empty and hidden:
-        /// - It won't show up in `get_deep_value()` results
-        /// - It won't be included in document snapshots
-        ///
-        /// Only works on root containers (containers without parents).
+        /// Does nothing for a container that is not a root or that the document does
+        /// not have, and only logs other errors (including a nested container of a type
+        /// this version does not know); use [`LoroDoc::try_delete_root_container`] to
+        /// see them.
         pub fn delete_root_container(&self, cid: ContainerID);
+        /// Delete the visible content of a root container and of every container nested
+        /// in it, and hide the root in this document, reporting failures.
+        ///
+        /// Nested containers are the children in each container's current state, the
+        /// metadata maps of all tree nodes (deleted ones too) and every stored mergeable
+        /// child, also one whose map key was later overwritten or deleted. The old child
+        /// container of an overwritten normal (non-mergeable) map value is not reached.
+        /// This also works on a root that is already unreachable, such as a mergeable
+        /// root whose owning tree node was deleted.
+        ///
+        /// What it does and does not do:
+        /// - The content is removed with ordinary deletion ops, so peers that import
+        ///   them see it removed too.
+        /// - Hiding is local to this document: it is not synced and not stored. Here
+        ///   the root is left out of `get_deep_value()` and, once cleared, of exported
+        ///   snapshots. Another document shows it as an empty root, unless it calls
+        ///   [`LoroDoc::set_hide_empty_root_containers`].
+        /// - State that later ops need stays. A text keeps its style anchors, and with
+        ///   them the value of every mark whose style expands both ways
+        ///   ([`ExpandType::Both`]): such a root is still exported (empty, so
+        ///   importers show it as `""`), and text inserted at the mark's place later
+        ///   takes that value. A mergeable text keeps them as well.
+        /// - History is not erased: a full `ExportMode::Snapshot` keeps the original
+        ///   ops. This is not a way to redact content.
+        ///
+        /// All or nothing: on `Err` the document is as before the call. Errors with
+        /// `ArgErr` for a non-root container or a nested container of a type this version
+        /// does not know, with `NotFoundError` for a mergeable container the document
+        /// does not have, with `AutoCommitNotStarted` on a detached document without
+        /// detached editing, and with `DuplicatedTransactionError` while another thread
+        /// is inside `apply_diff` on this document.
+        pub fn try_delete_root_container(&self, cid: ContainerID) -> LoroResult<()>;
         /// Set whether to hide empty root containers.
         ///
         /// # Example

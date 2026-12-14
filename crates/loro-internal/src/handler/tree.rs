@@ -6,7 +6,6 @@ use loro_common::{
     ContainerID, Counter, IdFull, IdLp, LoroError, LoroResult, LoroTreeError, LoroValue, PeerID,
     TreeID, ID,
 };
-use smallvec::smallvec;
 
 use crate::{
     container::tree::tree_op::TreeOp,
@@ -288,7 +287,7 @@ fn apply_tree_op(
     txn.apply_local_op(
         inner.container_idx,
         crate::op::RawOpContent::Tree(Arc::new(op)),
-        EventHint::Tree(smallvec![TreeDiffItem { target, action }]),
+        EventHint::tree(TreeDiffItem { target, action }),
         &inner.doc,
     )
 }
@@ -358,6 +357,15 @@ impl TreeHandler {
             |t| t.delete(target),
             |txn| self.delete_with_txn(txn, target),
         )
+    }
+
+    /// Deletes every live node, descendants before their parents: once a parent
+    /// is deleted, its children no longer have a live index to delete them at.
+    pub(crate) fn clear_with_txn(&self, txn: &mut Transaction) -> LoroResult<()> {
+        for node in self.get_nodes_under(TreeParentId::Root).into_iter().rev() {
+            self.delete_with_txn(txn, node.id)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn delete_with_txn(&self, txn: &mut Transaction, target: TreeID) -> LoroResult<()> {
@@ -528,7 +536,7 @@ impl TreeHandler {
                     parent: parent.tree_id(),
                     position: position.clone(),
                 })),
-                EventHint::TreeRevive { items, contents },
+                EventHint::tree_revive(items, contents),
                 &a.doc,
             )
         })?;
@@ -1052,13 +1060,7 @@ impl TreeHandler {
                 t.value.parent_links.clear();
                 Ok(())
             }
-            MaybeDetached::Attached(_) => {
-                let nodes = self.get_nodes_under(TreeParentId::Root);
-                for node in nodes {
-                    self.delete(node.id)?;
-                }
-                Ok(())
-            }
+            MaybeDetached::Attached(a) => a.with_txn(|txn| self.clear_with_txn(txn)),
         }
     }
 }

@@ -68,15 +68,18 @@ over graceful degradation.
   [../../context/internal-encoding.md](../../context/internal-encoding.md)
   before changing binary layout, JSON schema, import metadata, shallow snapshot,
   or op/value encoding.
-- `src/oplog/` and `src/dag/`: change storage, dependency ordering, pending
-  changes, version vectors/frontiers, shallow roots, and history traversal.
-  Frontiers and version vectors from callers:
+- `src/oplog/` and `src/dag/`: change storage (`src/oplog/change_store/`),
+  dependency ordering, pending changes, version vectors/frontiers, shallow
+  roots, and history traversal. Read `src/oplog/AGENTS.md` before changing
+  `ChangeStore`, `ReplayCache`, `SpanContainers`, or
+  `HistoryPackPolicy`. Frontiers and version vectors from callers:
   [../../context/version-input-contract.md](../../context/version-input-contract.md).
   `ChangeStore` is also read without the op log lock, so keep its lock order:
   [../../context/arena-parent-links.md](../../context/arena-parent-links.md).
-  `visit_history_blocks` holds the KV lock then the inner lock. Resident
-  blocks win. Callbacks must never reenter the store. Resolve cold map
-  winners across containers in one pass per diff, before child notifications.
+  `visit_history_blocks` and `visit_cold_span_changes` hold `external_kv` then
+  `inner`; resident blocks win and callbacks must never reenter the store.
+  Resolve cold map winners across containers in one pass per diff
+  (`DiffCalculator::resolve_map_diffs`), before child notifications.
   See [map diff rules](docs/diff_calc.md#register-only-concurrency).
 - Retained memory by component, what forces a full history parse, explicit parsed-cache
   release versus ordinary flushing, which kept KV values are copied out of their
@@ -163,8 +166,12 @@ over graceful degradation.
   rollback records and KV block-range decoding:
   [../../context/movable-list-op-validation.md](../../context/movable-list-op-validation.md).
 - Tree `Create`/`Move` parent and `Delete` target validation on import
-  (`validate_tree_parent_refs_in_import_scope`):
+  and cycle rejection in the author's tree
+  (`validate_tree_parent_refs_in_import_scope`, `validate_tree_edge`):
   [../../context/tree-parent-validation.md](../../context/tree-parent-validation.md).
+- `LoroDoc::try_delete_root_container` and `txn.rs` `PurgeScope`: purge
+  admits ops on deleted containers under the held txn lock and rolls back as a
+  whole: [../../context/delete-root-container.md](../../context/delete-root-container.md).
 - Root container visibility after import/checkout (`materialize_touched_roots`):
   [../../context/root-container-visibility.md](../../context/root-container-visibility.md).
 - Imported changes that reuse local op ids are checked against local history

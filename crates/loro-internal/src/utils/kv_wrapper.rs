@@ -34,6 +34,7 @@ impl KvWrapper {
                 // set false because it's depended by GC snapshot's import & export
                 MemKvConfig::default()
                     .should_encode_none(false)
+                    .check_entry_tag(Some(crate::state::container_store::check_state_entry))
                     .block_cache(block_cache),
             ))),
         }
@@ -57,11 +58,6 @@ impl KvWrapper {
         // validation of the checksums embedded in each SSTable block: a producer can emit a
         // self-consistent outer envelope containing an invalid inner table.
         bytes.into().import(&mut *kv)
-    }
-
-    #[cfg(all(feature = "low-memory", any(feature = "wasm", test)))]
-    pub(crate) fn export_segments(&self) -> Vec<crate::kv_store::SnapshotSlice> {
-        self.kv.lock().export_segments()
     }
 
     pub fn export(&self) -> Bytes {
@@ -187,7 +183,11 @@ impl KvWrapper {
         self.kv.lock().is_empty()
     }
 
-    #[cfg(feature = "low-memory")]
+    pub(crate) fn export_with<T>(&self, f: impl FnOnce(&mut dyn KvStore) -> T) -> T {
+        let mut kv = self.kv.lock();
+        f(&mut *kv)
+    }
+
     pub(crate) fn read_epoch(&self) -> Option<crate::kv_store::ReadRevision> {
         self.kv.lock().read_epoch()
     }

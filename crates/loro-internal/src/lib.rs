@@ -15,7 +15,6 @@ pub mod diff_calc;
 pub mod handler;
 pub mod sync;
 pub use state::container_tree;
-#[cfg(feature = "low-memory")]
 pub use state::{SnapshotRead, SnapshotReader, SnapshotValue};
 
 use crate::sync::{AtomicBool, AtomicUsize};
@@ -305,9 +304,16 @@ impl Drop for LoroDoc {
                 }
             }
 
-            let guard = ReleaseOnUnwind(&mut self.inner);
-            let _ = self.implicit_commit_then_stop();
-            std::mem::forget(guard);
+            let any_poisoned = self.inner.txn.is_poisoned()
+                || self.inner.oplog.is_poisoned()
+                || self.inner.state.is_poisoned()
+                || self.inner.diff_calculator.is_poisoned()
+                || self.inner.memory_budget.is_poisoned();
+            if !any_poisoned {
+                let guard = ReleaseOnUnwind(&mut self.inner);
+                let _ = self.implicit_commit_then_stop();
+                std::mem::forget(guard);
+            }
 
             match self
                 .inner

@@ -11,7 +11,10 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
 - `crates/loro-wasm`: `loro-crdt` WASM/TypeScript package. Read its
   [AGENTS.md](crates/loro-wasm/AGENTS.md) before changing bindings, exports,
   wrappers, or build scripts.
-- `crates/delta`, `crates/rle`, `crates/kv-store`, `crates/fractional_index`,
+- `crates/kv-store`: SSTable-backed KV store, paged snapshots, and compression.
+  Read its [AGENTS.md](crates/kv-store/AGENTS.md) before changing `MemKvStore`,
+  `SsTable`, `SnapshotSlice`, or `ReadRevision`/`ReadCursor`.
+- `crates/delta`, `crates/rle`, `crates/fractional_index`,
   `crates/loro-common`, and `packages/fractional-index`: shared primitives and
   packages.
 
@@ -60,6 +63,9 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
 - `import_batch` force-detach, batch-wide rollback scope, the never-exit-detached
   invariant, partial success and the per-blob outcomes of `import_batch_detailed`:
   [context/import-batch-atomicity.md](context/import-batch-atomicity.md).
+- `delete_root_container` purges (unreachable roots, `PurgeScope`, what is
+  reached, all-or-nothing rollback, lenient vs `try_*`):
+  [context/delete-root-container.md](context/delete-root-container.md).
 - Which root containers are visible (history-touched vs handle-acquired), and
   why replays materialize empty roots:
   [context/root-container-visibility.md](context/root-container-visibility.md).
@@ -76,7 +82,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
   [context/movable-list-op-validation.md](context/movable-list-op-validation.md).
 - Tree `Create`/`Move` parent and `Delete` target validation on import (the op's
   causal history, lookup by id then by target, why a fast-path orphan crashed
-  event conversion):
+  event conversion, and rejecting a placement that closes a cycle in the author's
+  tree):
   [context/tree-parent-validation.md](context/tree-parent-validation.md).
 - Shallow-snapshot dead-style redaction (null-only, both-expand exclusion,
   root-whitelisted latest state):
@@ -139,6 +146,12 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
 - How the arena learns a container's parent (parsed changes, state KV, the op
   log's creator resolver), its locking (including `ChangeStore`'s lock order),
   and import rollback: [context/arena-parent-links.md](context/arena-parent-links.md).
+- KV store SSTable, paged snapshot, `SharedBlockCache`, `ReadCursor`, and
+  explicit block/iterator state invariants:
+  [context/kv-store-invariants.md](context/kv-store-invariants.md).
+- OpLog & `ChangeStore` sparse cache, `BlockOwner`, `BodyVerificationState`,
+  rollback latch, `SpanContainers`, and `EncodedBlock` wire invariants:
+  [context/change-store-invariants.md](context/change-store-invariants.md).
 - Why a failed import's rollback keeps arena indices (DocState, caches and handlers
   are keyed by them) and what it drops instead:
   [context/failed-import-arena-indices.md](context/failed-import-arena-indices.md).
