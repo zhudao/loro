@@ -1,6 +1,6 @@
 # Versions and Peer Ids From Callers
 
-Verified against code 2026-11-08.
+Verified against code 2026-12-24.
 
 Frontiers, version vectors, id spans and peer ids reach the public API from
 callers, so they follow "invalid external input returns `Err`": no panic, and
@@ -19,6 +19,18 @@ into one entry broke the "at least 2 elements" invariant that `Frontiers::eq`
 relies on. All constructors now go through `FromIterator`/`push`, and
 `Frontiers::decode` inherits that. So callers normalize nothing; a caller who
 wants the minimal form uses `minimize_frontiers`.
+
+`fork_at`, `SnapshotAt`, `StateOnly` and `ShallowSnapshot` resolve the requested
+version in `encoding.rs::resolve_target_version`. Check each id for missing or
+trimmed history first, then minimize the frontiers before testing coverage of
+the shallow root. A retained root head can be redundant beside a later op.
+A proper subset of a multi-head root by itself still fails. Use the same
+minimal frontiers for checkout and the exported history. Otherwise
+`validate_frontiers_and_head_summary` rejects a head behind its peer's last op,
+or a redundant last op survives as a spurious head (loro-dev/loro#1426).
+The [single-head export guard](internal-encoding.md#shallow-state-only-and-snapshotat)
+applies to the selected shallow root. Concurrent heads of the target version
+must all survive.
 
 `AppDag::try_get` returns `None` for any id it does not hold, including negative
 counters. `ensure_lazy_load_node` must stop for those before it treats a missing
@@ -94,6 +106,44 @@ failed edit did not reach. `update` returns it as `UpdateTimeoutError::Loro`,
 which outranks a timeout. A diff with no edits touches nothing and returns `Ok`,
 even on a deleted container.
 
+## WASM update exports
+
+Verified against code 2026-12-24.
+
+`LoroDoc.export({ mode: "update", from })` and `exportJsonUpdates(start, end)`
+receive version vectors as JS values. In `crates/loro-wasm/src/lib.rs`,
+`VersionVector::resolve` checks each supplied vector before the document can
+commit. Only a live wrapper created by the same WASM instance is accepted,
+including through a transparent proxy such as Vue's `ref(doc.version()).value`.
+To move a vector between instances, encode it and call `VersionVector.decode`
+in the receiving instance.
+
+Every factory must return `VersionVector::wrap`, including the constructor
+and the two vectors in import metadata. It registers the wrapper as a weak
+key in a per-instance JS `WeakMap`. Direct lookups use object identity.
+For proxies, `newVectorRegistry` reads a non-enumerable symbol descriptor to
+find a candidate and checks that the candidate is already registered. A
+copy of the descriptor must not count as an alias. The lookup briefly sets
+a fresh symbol in the original's private slot, checks that the proxy sees
+the same value and restores the slot in `finally`. It works on sealed
+wrappers. A proxy that hides descriptors or freezes the slot cannot be
+verified. Use the original object in that case. Throwing proxy traps become
+ordinary errors before the document can commit.
+
+The ID always comes from the WeakMap. Export never reads `__wbg_ptr`. The
+Rust table stores weak references and `Drop` removes the entry on release. Resolving
+an export borrows the current vector by `Rc` without iterating over peers.
+`VersionVector::edit` updates the entry after a mutation and preserves an
+in-progress export's view if a callback edits the same vector.
+
+Two JS identity details matter. Calling `free()` through a proxy must pass
+the original wrapper to wasm-bindgen's destructor, so it unregisters the
+same finalizer token used at creation. Also, returning a registered object
+from the constructor would replace a subclass's `this`. The package build
+restores the prototype chosen by JS on that same object. Recheck
+`preserveVersionVectorPrototype` in `crates/loro-wasm/scripts/build.ts` when
+upgrading wasm-bindgen.
+
 ## Tests
 
 - `crates/loro/tests/contracts/version_frontiers.rs`: constructors, `checkout`,
@@ -102,3 +152,4 @@ even on a deleted container.
   writes, recovery, and the import that makes a peer unusable.
 - `crates/loro/tests/integration_test/text_update_test.rs`.
 - `crates/loro-wasm/tests/detached_editing.test.ts`.
+- `crates/loro-wasm/tests/version_vector_export.test.ts`.

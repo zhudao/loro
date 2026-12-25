@@ -58,7 +58,11 @@ use super::{
     text_styles, tree_revive, DiffBatch,
 };
 use crate::{
-    container::{idx::ContainerIdx, list::list_op::InnerListOp},
+    container::{
+        idx::ContainerIdx,
+        list::list_op::InnerListOp,
+        richtext::richtext_state::{LaterInsertions, StyleStepMatch},
+    },
     delta::{ResolvedMapValue, TreeExternalDiff},
     event::Diff,
     handler::ValueOrHandler,
@@ -72,23 +76,64 @@ use crate::{
 #[derive(Clone, Copy)]
 pub(crate) struct Ownership<'a> {
     pub(crate) step: StepOps,
+    /// The edits used to rebase the step, including untracked insertions.
+    pub(super) later: Option<&'a DiffBatch>,
     values: &'a ProvenanceCore,
     positions: &'a ProvenanceCore,
+    relinquished: &'a FxHashMap<IdLp, (Lamport, loro_common::Counter)>,
 }
 
 impl<'a> Ownership<'a> {
     pub(crate) fn new(step: StepOps, provenance: &'a ProvenancePair) -> Self {
         Self {
             step,
+            later: None,
             values: &provenance.values,
             positions: &provenance.positions,
+            relinquished: &provenance.relinquished,
         }
+    }
+
+    pub(crate) fn with_later(self, later: Option<&'a DiffBatch>) -> Self {
+        Self { later, ..self }
     }
 
     /// Whether the step may revert `winner`, the op in effect on a value: a
     /// map key, a movable-list element's value, a text style key.
     pub(crate) fn owns_value(&self, winner: IdLp) -> bool {
         self.values.is_own_effective_op(&self.step, winner)
+    }
+
+    /// The step's mark, possibly restored by a subsequent undo or redo.
+    pub(crate) fn effective_style_op(
+        &self,
+        winner: IdLp,
+        inserted: &LaterInsertions,
+    ) -> StyleStepMatch {
+        if !self.step.is_before(winner) {
+            // A redo can itself have written the restored mark.
+            if !self.step.contains(winner) {
+                return StyleStepMatch::Outside;
+            }
+            if self.values.has_live_restore(winner) {
+                return StyleStepMatch::Restored {
+                    original: winner,
+                    inserted: inserted.clone(),
+                };
+            }
+            return StyleStepMatch::Direct(inserted.clone());
+        }
+        let source = self.values.effective_op(&self.step, winner);
+        if self.step.contains(source) {
+            StyleStepMatch::Restored {
+                original: source,
+                inserted: inserted.clone(),
+            }
+        } else if let Some(&(first, _)) = self.relinquished.get(&source) {
+            StyleStepMatch::Relinquished(first)
+        } else {
+            StyleStepMatch::Outside
+        }
     }
 
     /// Whether the step may revert `winner`, the op that places a
@@ -105,9 +150,8 @@ pub(crate) struct Step<'a> {
     pub(crate) span: IdSpan,
     /// The version the step's (first) run of ops was made on.
     pub(crate) deps: &'a Frontiers,
-    /// Whether the step may hold style ops (not when it is served by a
-    /// recorded inverse, which never holds marks).
-    pub(crate) has_style_ops: bool,
+    /// Texts the step marked. Recorded inverses never hold marks.
+    pub(crate) marked_texts: &'a [text_styles::MarkedText],
     /// The op that placed each tree node the step's inverse puts back, at
     /// the step's deps.
     pub(crate) tree_placed_by: &'a tree_revive::Placements,
@@ -216,7 +260,7 @@ pub(crate) fn keep_owned(
 ) -> Owned {
     let rule = &step.rule;
     let styles =
-        text_styles::restyle_text_diffs(doc, diff, step.span, step.has_style_ops, rule, view);
+        text_styles::restyle_text_diffs(doc, diff, step.span, step.marked_texts, rule, view);
     let keys = keep_owned_map_keys(doc, diff, rule, &view.map);
     let tree_restores = keep_owned_tree_positions(doc, diff, rule, &view.map, step.tree_placed_by);
     Owned {
