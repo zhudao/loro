@@ -210,8 +210,11 @@ impl LoroDoc {
         // renewal panic too; `DeferredPanic` keeps the first one.
         let mut panic = DeferredPanic::default();
         let result = panic.run(f);
-        drop(guard);
-        panic.run(|| self.renew_txn_if_auto_commit(options));
+        let notifications = self.take_deferred_notifications();
+        // Renew with the lock held: waiting for it again with undelivered events could
+        // deadlock (`undo/delivery.rs`).
+        panic.run(|| self._renew_txn_if_auto_commit_with_guard(options, guard));
+        panic.run(|| self.notify_deferred(notifications));
         panic.resume();
         result.unwrap()
     }
@@ -264,6 +267,8 @@ impl LoroDoc {
                 peer_id_change_subs: SubscriberSetWithQueue::new(),
                 pre_commit_subs: SubscriberSetWithQueue::new(),
                 first_commit_from_peer_subs: SubscriberSetWithQueue::new(),
+                deferred_notifications: Default::default(),
+                held_deliveries: Default::default(),
                 undo_managers: crate::sync::Mutex::new(Vec::new()),
                 active_undo_managers: std::sync::atomic::AtomicUsize::new(0),
                 memory_budget: crate::sync::Mutex::new(MemoryBudget::default()),
@@ -294,14 +299,15 @@ impl LoroDoc {
     }
 
     pub fn fork(&self) -> Self {
-        if self.is_detached() {
-            return self
-                .fork_at_inner(&self.state_frontiers(), false)
-                .expect("fork_at on detached doc should not fail");
-        }
-
+        // Decide under the barrier: another thread can attach or detach the document.
         let snapshot = self
-            .with_barrier(|| encoding::fast_snapshot::encode_snapshot_inner_for_fork(self))
+            .with_barrier(|| {
+                if self.is_detached() {
+                    encoding::export_snapshot_at_inner(self, &self.state_frontiers())
+                } else {
+                    encoding::fast_snapshot::encode_snapshot_inner_for_fork(self)
+                }
+            })
             .expect("forking a valid document should encode a snapshot");
         self.fork_from_snapshot(snapshot).unwrap()
     }
@@ -382,27 +388,43 @@ impl LoroDoc {
         if peer == PeerID::MAX {
             return Err(LoroError::InvalidPeerID);
         }
-        let next_id = self.oplog.lock().next_id(peer);
-        let auto_commit = self.auto_commit.load(Acquire);
-        let doc_state = self.state.lock();
-        let in_txn = doc_state.is_in_txn();
-        if !auto_commit && in_txn {
+        // The transaction lock keeps the change out of another thread's undo.
+        if self.auto_commit.load(Acquire) && !self.txn.is_held_by_current_thread() {
+            // The barrier commits the open edits with the old peer, and delivers the change
+            // after their event. It keeps the options for the next commit.
+            self.with_barrier(|| self.change_peer(peer));
+            return Ok(());
+        }
+
+        // A manual transaction, or a pre-commit callback: neither can be committed here.
+        let guard = (!self.txn.is_held_by_current_thread()).then(|| self.txn.lock());
+        if self.state.lock().is_in_txn() {
             return Err(LoroError::TransactionError(
                 "Cannot change peer id during transaction"
                     .to_string()
                     .into_boxed_str(),
             ));
         }
-        doc_state
-            .peer
-            .store(peer, std::sync::atomic::Ordering::Relaxed);
-        drop(doc_state);
-        if auto_commit && in_txn {
-            // Use implicit-style barrier to avoid swallowing next-commit options
-            self.with_barrier(|| {});
+        self.change_peer(peer);
+        if guard.is_some() {
+            let notifications = self.take_deferred_notifications();
+            drop(guard);
+            self.notify_deferred(notifications);
         }
-        self.peer_id_change_subs.emit(&(), next_id);
         Ok(())
+    }
+
+    /// Call it with the transaction lock held. The subscribers hear of it when the lock is
+    /// released.
+    fn change_peer(&self, peer: PeerID) {
+        let change = {
+            let oplog = self.oplog.lock();
+            let state = self.state.lock();
+            state.peer.store(peer, std::sync::atomic::Ordering::Relaxed);
+            let turn = self.observer.activity().assign_undo_turn();
+            (oplog.next_id(peer), turn)
+        };
+        self.deferred_notifications.lock().peer_ids.push(change);
     }
 
     /// Renews the PeerID for the document.
@@ -433,6 +455,7 @@ impl LoroDoc {
         Option<CommitOptions>,
         LoroMutexGuard<'_, Option<Transaction>>,
     ) {
+        self.txn.let_waiters_first();
         // Implicit commit: preserve options on empty commit
         let (a, b) = self.commit_internal(CommitOptions::new().immediate_renew(false), true);
         (a, b.unwrap())
@@ -447,6 +470,12 @@ impl LoroDoc {
         // Explicit commit: swallow options on empty commit
         self.commit_internal(CommitOptions::new().immediate_renew(true), false)
             .0
+    }
+
+    /// Implicitly commit what is pending now. What its subscribers write stays pending, unlike
+    /// with [`Self::implicit_commit_then_stop`].
+    pub(crate) fn commit_pending_once(&self) {
+        let _ = self.commit_internal(CommitOptions::new().immediate_renew(true), true);
     }
 
     /// This method is called before the commit.
@@ -780,7 +809,29 @@ impl LoroDoc {
     /// You need to call `checkout` to make it take effect.
     #[inline(always)]
     pub fn is_detached(&self) -> bool {
-        self.detached.load(Acquire)
+        self.oplog.view().read_detached(&self.detached)
+    }
+
+    /// What checks the state out and back asserts this, so a new caller that forgets
+    /// [`Self::hide_checkouts`] is noticed.
+    #[inline]
+    pub(crate) fn debug_assert_checkouts_hidden(&self) {
+        debug_assert!(
+            self.oplog.view().is_owned_by_current_thread(),
+            "a temporary checkout must be hidden from other threads"
+        );
+    }
+
+    /// Hide temporary checkouts from other threads until the guard is dropped: they wait when
+    /// they read the document, and [`Self::is_detached`] tells them what it was before. Call
+    /// it in a barrier, and run no user code until the state is restored.
+    pub(crate) fn hide_checkouts(&self) -> Option<crate::lock::ClosedView<'_>> {
+        let is_detached = self.detached.load(Acquire);
+        let view = self.oplog.view();
+        view.let_waiters_first();
+        let _oplog = self.oplog.lock();
+        let _state = self.state.lock();
+        view.close(is_detached)
     }
 
     pub(crate) fn set_detached(&self, detached: bool) {
@@ -1146,6 +1197,7 @@ impl LoroDoc {
                 by: EventTriggerKind::Import,
                 new_version: Cow::Owned(oplog.frontiers().clone()),
                 local_inverse: None,
+                undone_by: crate::undo::reply::replying_to(),
             },
             diff_mode,
         );
@@ -1597,15 +1649,54 @@ impl LoroDoc {
         Self::finish_decoded_changes_import(&mut oplog, rollback_enabled, result)
     }
 
+    /// Take the recorded events for the subscribers. They run now if this thread does
+    /// not hold the transaction lock. Otherwise they run when the operation that holds
+    /// it has released it ([`Self::take_deferred_notifications`]): a callback may edit,
+    /// commit, export or check out this document, and another thread's callback may
+    /// wait for the lock. See context/callback-panics.md.
     fn emit_events(&self) {
         // we should not hold the lock when emitting events
         let events = {
+            let oplog = self.oplog.lock();
             let mut state = self.state.lock();
-            state.take_events()
+            let mut events = state.take_events_to_deliver();
+            if !events.is_empty() {
+                let peer = state.peer.load(std::sync::atomic::Ordering::Relaxed);
+                let next_id = oplog.next_id(peer);
+                for event in &mut events {
+                    event.next_id = Some(next_id);
+                }
+            }
+            events
         };
+        if self.txn.is_held_by_current_thread() {
+            self.deferred_notifications.lock().events.extend(events);
+        } else {
+            self.observer.emit_all(events);
+        }
+    }
+
+    /// What this thread's operation has to tell subscribers. Call it right before
+    /// releasing the transaction lock and pass the result to [`Self::notify_deferred`]
+    /// once the lock is released and the transaction renewed.
+    #[must_use]
+    fn take_deferred_notifications(&self) -> DeferredNotifications {
+        std::mem::take(&mut *self.deferred_notifications.lock())
+    }
+
+    fn notify_deferred(&self, mut notifications: DeferredNotifications) {
+        if notifications.events.is_empty() && notifications.peer_ids.is_empty() {
+            return;
+        }
         let mut panic = DeferredPanic::default();
-        for event in events {
-            panic.run(|| self.observer.emit(event));
+        // A public callback may already write with the new peer id, so the undo managers
+        // must know it.
+        let hooks = self
+            .observer
+            .notify_managers(&mut notifications.events, &mut notifications.peer_ids);
+        panic.run(|| self.observer.emit_notified(notifications.events, hooks));
+        for (id, _) in notifications.peer_ids {
+            panic.run(|| self.peer_id_change_subs.emit(&(), id));
         }
         panic.resume();
     }
@@ -1901,6 +1992,7 @@ impl LoroDoc {
         };
 
         let latest_frontiers = self.state_frontiers();
+        let hidden = self.hide_checkouts();
         let recording_guard = self.suspend_recording();
 
         let stored_remap: &FxHashMap<ContainerID, ContainerID> = &tables.container_remap;
@@ -2065,6 +2157,7 @@ impl LoroDoc {
         }
 
         drop(recording_guard);
+        drop(hidden);
         // Native identity edits must use the same transaction lock that
         // protected capture/preparation. Releasing it here lets a waiting
         // writer delete elements or anchors before the plan uses them.
@@ -2201,16 +2294,70 @@ impl LoroDoc {
     pub fn revert_to(&self, target: &Frontiers) -> LoroResult<()> {
         // TODO: test when the doc is readonly
         // TODO: test when the doc is detached but enabled editing
+        // An edit of another thread in between would not be in the diff.
+        let _exclusive = self.lock_exclusive(true)?;
+        // Includes edits that are still pending.
         let f = self.state_frontiers();
-        let diff = self.diff_events(&f, target, Recording::Revert)?;
+        let mut tied = Vec::new();
+        let diff = self.diff_events_at_target(&f, target, Recording::Revert, |events| {
+            tied = self.tied_tree_siblings(events)
+        })?;
         // This doc kept the state of the mergeable children and of the tree nodes the
         // target re-activates, so apply their actual changes rather than the full states
         // `diff` reports.
-        self.apply_diff_all_or_nothing(
-            DiffBatch::from_changes(diff),
-            &mut Default::default(),
-            false,
-        )
+        self.all_or_nothing(|| {
+            let remap = &mut Default::default();
+            self._apply_diff(DiffBatch::from_changes(diff), remap, false)?;
+            self.restore_tied_tree_siblings(tied, remap)
+        })
+    }
+
+    /// The groups of siblings with the same fractional index that the tree diffs in
+    /// `events` place a node in, in the order they have now, at the target of the diffs.
+    fn tied_tree_siblings(
+        &self,
+        events: &[DocDiff],
+    ) -> Vec<(ContainerID, Vec<loro_common::TreeID>)> {
+        let mut groups = Vec::new();
+        for container in events.iter().flat_map(|e| e.diff.iter()) {
+            let crate::event::Diff::Tree(diff) = &container.diff else {
+                continue;
+            };
+            let mut state = self.state.lock();
+            state.with_state(container.idx, |state| {
+                let tree = state.as_tree_state().unwrap();
+                let mut seen = FxHashSet::default();
+                for item in diff.iter() {
+                    if seen.contains(&item.target) {
+                        continue;
+                    }
+                    let group = tree.siblings_at_same_position(&item.target);
+                    seen.extend(group.iter().copied());
+                    if group.len() > 1 {
+                        groups.push((container.id.clone(), group));
+                    }
+                }
+            });
+        }
+        groups
+    }
+
+    fn restore_tied_tree_siblings(
+        &self,
+        groups: Vec<(ContainerID, Vec<loro_common::TreeID>)>,
+        remap: &FxHashMap<ContainerID, ContainerID>,
+    ) -> LoroResult<()> {
+        for (tree, mut siblings) in groups {
+            let (tree, _) = resolve_container_remap(tree, remap);
+            let Some(Handler::Tree(tree)) = self.get_handler(tree) else {
+                continue;
+            };
+            for node in &mut siblings {
+                crate::handler::remap_tree_id(node, remap);
+            }
+            tree.restore_tied_order(&siblings)?;
+        }
+        Ok(())
     }
 
     /// Calculate the diff between two versions so that apply diff on a will make the state same as b.
@@ -2218,7 +2365,7 @@ impl LoroDoc {
     /// NOTE: This method will make the doc enter the **detached mode**.
     // FIXME: This method needs testing (no event should be emitted during processing this)
     pub fn diff(&self, a: &Frontiers, b: &Frontiers) -> LoroResult<DiffBatch> {
-        let mut batch = DiffBatch::new(self.diff_events(a, b, Recording::Events)?);
+        let mut batch = DiffBatch::new(self.diff_events(a, b, Recording::Diff)?);
         batch.full_state = true;
         Ok(batch)
     }
@@ -2230,6 +2377,7 @@ impl LoroDoc {
         latest: &Frontiers,
         read: impl FnOnce() -> LoroResult<T>,
     ) -> LoroResult<T> {
+        self.debug_assert_checkouts_hidden();
         let was_detached = self.is_detached();
         let result = read();
         let restored = self._checkout_without_emitting(latest, false, false);
@@ -2311,6 +2459,7 @@ impl LoroDoc {
         to_shrink_frontiers: bool,
         recording: Recording,
     ) -> LoroResult<Vec<DocDiff>> {
+        self.debug_assert_checkouts_hidden();
         self._checkout_without_emitting(from, to_shrink_frontiers, false)?;
         self.record_checkout(to, to_shrink_frontiers, recording)
     }
@@ -2360,6 +2509,7 @@ impl LoroDoc {
         }
         let was_detached = self.is_detached();
         let old_frontiers = self.state_frontiers();
+        let hidden = self.hide_checkouts();
         let recording_guard = self.suspend_recording();
         let mut result = self.checkout_diff_events(a, b, true, recording);
         if let Ok(events) = &mut result {
@@ -2372,8 +2522,10 @@ impl LoroDoc {
         if !was_detached {
             self.set_detached(false);
         }
-        barrier.finish(!was_detached);
+        // Record again before another thread can commit, or its event is lost.
         drop(recording_guard);
+        drop(hidden);
+        barrier.finish(!was_detached);
         result
     }
 
@@ -2388,6 +2540,8 @@ impl LoroDoc {
     /// `context/apply-diff-atomicity.md`.
     #[inline]
     pub fn apply_diff(&self, diff: DiffBatch) -> LoroResult<()> {
+        // Otherwise a rollback would have to drop what other threads wrote meanwhile.
+        let _exclusive = self.lock_exclusive(false)?;
         self.apply_diff_all_or_nothing(diff, &mut Default::default(), true)
     }
 
@@ -2399,6 +2553,11 @@ impl LoroDoc {
         container_remap: &mut FxHashMap<ContainerID, ContainerID>,
         skip_unreachable: bool,
     ) -> LoroResult<()> {
+        self.all_or_nothing(|| self._apply_diff(diff, container_remap, skip_unreachable))
+    }
+
+    /// Run `write`, which adds ops to the current transaction, and take them back if it fails.
+    fn all_or_nothing(&self, write: impl FnOnce() -> LoroResult<()>) -> LoroResult<()> {
         if !self.can_edit() {
             return Err(LoroError::EditWhenDetached);
         }
@@ -2414,7 +2573,7 @@ impl LoroDoc {
         self.touch_access_tick();
         let linear_before = wasm_linear_memory_bytes();
         let scope = self.begin_apply_diff_scope();
-        let mut result = self._apply_diff(diff, container_remap, skip_unreachable);
+        let mut result = write();
         if result.is_ok() {
             let guard = self.txn.lock();
             if let Some(txn) = guard.as_ref() {
@@ -2729,6 +2888,7 @@ impl LoroDoc {
                         diff: Cow::Owned(diff),
                         new_version: Cow::Owned(before_batch.clone()),
                         local_inverse: None,
+                        undone_by: crate::undo::reply::replying_to(),
                     },
                     diff_mode,
                 )
@@ -3486,9 +3646,12 @@ impl LoroDoc {
         self.observer.subscribe_root(callback)
     }
 
-    pub(crate) fn subscribe_undo(&self, callback: Subscriber) -> Subscription {
+    pub(crate) fn subscribe_undo(
+        &self,
+        callback: crate::subscription::ManagerCallback,
+    ) -> Subscription {
         let _state = self.start_observer_recording();
-        self.observer.subscribe_undo(callback)
+        self.observer.subscribe_manager(callback)
     }
 
     pub fn subscribe(&self, container_id: &ContainerID, callback: Subscriber) -> Subscription {
@@ -4265,20 +4428,26 @@ impl LoroDoc {
         if result.is_ok() {
             self.emit_events();
         }
-        drop(guard);
-        if self.config.detached_editing() {
+        let renew = if self.config.detached_editing() {
             if result.is_ok() {
+                // Under the lock: the event comes first, then the new peer id.
                 self.renew_peer_id();
             }
-            self.renew_txn_if_auto_commit(options);
+            true
         } else if result.is_err() {
-            if !was_detached {
-                self.renew_txn_if_auto_commit(options);
-            }
-        } else if !self.is_detached() {
-            self.renew_txn_if_auto_commit(options);
+            !was_detached
+        } else {
+            !self.is_detached()
+        };
+        let notifications = self.take_deferred_notifications();
+        // Keep the lock until the transaction is renewed, see `with_barrier`.
+        if renew {
+            self._renew_txn_if_auto_commit_with_guard(options, guard);
+        } else {
+            drop(guard);
         }
 
+        self.notify_deferred(notifications);
         result
     }
 
@@ -4376,14 +4545,11 @@ impl LoroDoc {
             ));
         };
 
-        let (diff, diff_mode) = calc.try_calc_diff_internal(
-            &oplog,
-            &before,
-            &state.frontiers,
-            after,
-            &frontiers,
-            None,
-        )?;
+        calc.net_tree_diffs = state.recording().is_net();
+        let diff =
+            calc.try_calc_diff_internal(&oplog, &before, &state.frontiers, after, &frontiers, None);
+        calc.net_tree_diffs = false;
+        let (diff, diff_mode) = diff?;
         self.set_detached(true);
         // A forward checkout can revive map/list children queried while state
         // lagged behind history, even when the public event is an import.
@@ -4395,6 +4561,7 @@ impl LoroDoc {
                 by: triggered_by,
                 new_version: Cow::Owned(frontiers.clone()),
                 local_inverse: None,
+                undone_by: crate::undo::reply::replying_to(),
             },
             diff_mode,
         )?;
@@ -5812,7 +5979,9 @@ impl BatchImportGuard<'_> {
             doc.refresh_cached_doc_bytes_unlocked();
         }
         let pending = doc.oplog.lock().pending_changes.version_range();
+        let notifications = doc.take_deferred_notifications();
         doc._renew_txn_if_auto_commit_with_guard(options, txn);
+        doc.notify_deferred(notifications);
         (checkout.err(), pending)
     }
 }
@@ -8403,6 +8572,18 @@ fn extend_recreated_diff_children(diff: &crate::event::Diff, out: &mut FxHashSet
         ),
         _ => {}
     }
+}
+
+/// What an operation has to tell subscribers once it has released the transaction
+/// lock. See [`LoroDoc::emit_events`].
+#[derive(Default)]
+pub(crate) struct DeferredNotifications {
+    events: Vec<DocDiff>,
+    /// Peer ids set under the lock.
+    peer_ids: Vec<(
+        ID,
+        crate::undo::delivery::Turn<crate::undo::delivery::UndoOrder>,
+    )>,
 }
 
 /// RAII guard for an implicit-commit barrier (`implicit_commit_then_stop`):

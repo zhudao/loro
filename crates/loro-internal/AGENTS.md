@@ -124,7 +124,10 @@ over graceful degradation.
   trackers use `diff_calc/tracker_texts.rs` and `tracker_values.rs`:
   [../../context/text-arena-growth.md](../../context/text-arena-growth.md).
 - `src/utils/subscription.rs`, `src/subscription.rs`, `src/txn.rs` commit:
-  user callbacks that panic must not poison locks or drop events:
+  user callbacks may use the document from any thread, and one that panics must not poison
+  locks or drop events. Never wait for a public delivery, never call back under the
+  transaction lock, the undo gate or a manager's lock; updating the undo managers runs no
+  user code. `src/undo/delivery.rs` orders the events:
   [../../context/callback-panics.md](../../context/callback-panics.md).
 - `src/state.rs` and `src/state/`: materialized document state, container stores,
   diff application, checkout/replay, deep value, dead-container tracking, and
@@ -164,7 +167,8 @@ over graceful degradation.
   each new op still covers `base_vv` before trusting the cached base. The tree
   calculator's cache transitions:
   [../../context/tree-checkout-window.md](../../context/tree-checkout-window.md).
-  Which tree diff modes carry raw ops, and how tree events are built for each:
+  Which tree diff modes carry raw ops, how tree events are built for each, and why
+  `revert_to`/`diff` must use net diffs (`tree/net.rs`), not the steps in between:
   [../../context/tree-events.md](../../context/tree-events.md).
 - `src/undo/tree_revive.rs`, `txn.rs` `tree_op_inverse`, the tree arm of
   `Handler::apply_diff`: a deleted tree node comes back as it is; never append a
@@ -259,6 +263,8 @@ coverage under `crates/fuzz` and ask before running long fuzz targets.
 - Snapshot/import paths must be atomic: if decode or state application fails,
   rollback must leave the document usable.
 - Preserve attached/detached document state when export paths temporarily
-  checkout another version.
+  checkout another version, and hide it from other threads with
+  `LoroDoc::hide_checkouts`; see
+  [temporary checkouts](../../context/temporary-checkouts.md).
 - If a change affects `crates/loro` or `crates/loro-wasm` behavior, add or update
   tests at the wrapper layer as well as the internal layer when practical.

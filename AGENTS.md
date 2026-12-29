@@ -77,6 +77,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
   [context/version-input-contract.md](context/version-input-contract.md).
 - `apply_diff`/`revert_to` rollback of a failed batch, reused op ids, other
   threads: [context/apply-diff-atomicity.md](context/apply-diff-atomicity.md).
+- Operations that check the state out for a while (`diff`, `fork_at`, some exports) hide it
+  from other threads: [context/temporary-checkouts.md](context/temporary-checkouts.md).
 - Movable-list `Move`/`Set` import validation, and why a move of a deleted element
   is applied rather than rejected:
   [context/movable-list-op-validation.md](context/movable-list-op-validation.md).
@@ -101,8 +103,8 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
   [context/text-delta-chunking.md](context/text-delta-chunking.md).
 - Tree diff cache transitions and why their lamport window comes from the two
   versions, not the replay base: [context/tree-checkout-window.md](context/tree-checkout-window.md).
-- Tree event invariants (revived subtrees get `Create`s) and the two event
-  paths, diff-calculator vs raw ops: [context/tree-events.md](context/tree-events.md).
+- Tree event invariants (revived subtrees get `Create`s), the two event
+  paths, diff-calculator vs raw ops, and the net diffs of `revert_to` and `diff`: [context/tree-events.md](context/tree-events.md).
 - Undo/redo of tree deletions: the subtree comes back as it is with one move,
   recorded in O(1); the `Create`/`Move` rules of `apply_diff` for nodes a doc
   already has; which tree items an undo applies next to a peer's moves:
@@ -166,8 +168,9 @@ Loro is a Rust CRDT workspace with JS/WASM packaging.
   [context/unknown-containers.md](context/unknown-containers.md).
 - Why parsed change blocks keep text and list values out of doc-wide arenas
   (`ValueSlice`, tracker tables): [context/text-arena-growth.md](context/text-arena-growth.md).
-- User callbacks that panic (subscribers, pre-commit, local updates): no poisoned
-  locks, lost events or hangs: [context/callback-panics.md](context/callback-panics.md).
+- User callbacks (subscribers, pre-commit, local updates, undo hooks): which locks they
+  run under, why a delivery never waits for another thread, the order of events
+  across threads, and panics: [context/callback-panics.md](context/callback-panics.md).
 - Where a long-lived `LoroDoc`'s memory goes, which operations expand lazy history,
   release paths, the ranked optimization list, and what has landed:
   [context/memory-analysis.md](context/memory-analysis.md).
