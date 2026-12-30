@@ -1,6 +1,6 @@
 use std::{cell::RefCell, collections::VecDeque, sync::Arc};
 
-use crate::subscription::{HookCall, HookCalls, ManagerNotice};
+use crate::subscription::{HookCall, ManagerNotice};
 use crate::sync::{AtomicU64, Mutex};
 use crate::utils::subscription::DeferredPanic;
 use loro_common::{
@@ -1599,7 +1599,7 @@ impl Drop for StatsMarkOnDrop {
 /// What waits for the end of the undo gate.
 #[derive(Default)]
 pub(crate) struct HeldDeliveries {
-    pub(crate) post_commits: Vec<(crate::txn::PostCommit, IdSpan, HookCalls)>,
+    pub(crate) post_commits: Vec<crate::txn::HeldCommit>,
     /// `on_push` for a step that no event recorded.
     checkpoint: Option<HookCall>,
 }
@@ -1630,9 +1630,16 @@ impl LoroDoc {
         // Other threads that edit without committing could keep this going, so after some
         // attempts their edits are committed under the gate.
         for attempt in 0.. {
-            if commit_pending {
+            // Most undos find nothing to commit. The next check is under the gate.
+            if commit_pending && self.has_pending_edits() {
                 // An implicit commit preserves next-commit options across an empty commit.
-                self.with_barrier(|| {});
+                if attempt == 0 {
+                    // With the replies of subscribers, or they would come after the undo.
+                    self.with_barrier(|| {});
+                } else {
+                    // Only a subscriber that answers every event, or another thread, leaves more.
+                    self.commit_pending_once();
+                }
             }
             self.observer.settle_undo();
             let gate = txn.lock_exclusive();

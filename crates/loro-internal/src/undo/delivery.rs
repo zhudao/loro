@@ -62,6 +62,15 @@ impl<O: Order> Drop for Turn<O> {
     }
 }
 
+/// Turns mostly end in order.
+fn remove_turn<T>(open: &mut VecDeque<(u64, T)>, id: u64) {
+    if open.front().is_some_and(|(front, _)| *front == id) {
+        open.pop_front();
+    } else {
+        open.retain(|(open, _)| *open != id);
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct UndoOrder {
     state: Mutex<UndoTurns>,
@@ -124,7 +133,7 @@ impl UndoOrder {
 impl Order for UndoOrder {
     fn end(&self, id: u64) {
         let mut state = self.state.lock();
-        state.open.retain(|(open, _)| *open != id);
+        remove_turn(&mut state.open, id);
         let has_waiting = state.waiting > 0;
         drop(state);
         if has_waiting {
@@ -136,8 +145,10 @@ impl Order for UndoOrder {
 /// With more events than this left for one thread, the threads that add to them slow down
 /// and take over the delivery.
 const MAX_LEFT: usize = 16;
-/// They slow down by at most this per event: the callback may need a lock they hold.
+/// They slow down by at most this per event: the callback may need a lock they hold. While
+/// one callback runs, each pause in vain halves the next one.
 const MAX_PAUSE: Duration = Duration::from_millis(100);
+const MIN_PAUSE: Duration = Duration::from_millis(5);
 
 #[derive(Default)]
 pub(crate) struct PublicOrder {
@@ -156,6 +167,9 @@ struct PublicTurns {
     is_delivering: bool,
     /// Threads that slow down. They can take over.
     paused: usize,
+    /// The pauses in vain since the last delivery ended. The callback may need a lock which
+    /// a pausing thread holds, but it may also just be slow.
+    vain_pauses: u32,
 }
 
 impl PublicTurns {
@@ -240,10 +254,18 @@ impl PublicOrder {
         if state.left <= MAX_LEFT {
             return state;
         }
-        let end = Instant::now() + MAX_PAUSE;
+        let vain_pauses = state.vain_pauses;
+        // More threads must not add more events, so each of them pauses longer.
+        let pause = (MAX_PAUSE / (1 << vain_pauses.min(10))).max(MIN_PAUSE);
+        let pause = (pause * (state.paused as u32 + 1)).min(MAX_PAUSE);
+        let end = Instant::now() + pause;
         state.paused += 1;
         while state.left > MAX_LEFT && state.is_delivering {
             let Some(rest) = end.checked_duration_since(Instant::now()) else {
+                // Threads that paused at the same time count once.
+                if state.vain_pauses == vain_pauses {
+                    state.vain_pauses += 1;
+                }
                 break;
             };
             state = match self.changed.wait_timeout(state, rest) {
@@ -275,8 +297,9 @@ impl PublicOrder {
 
     fn finish(&self, id: u64) -> MutexGuard<'_, PublicTurns> {
         let mut state = self.state.lock();
-        state.open.retain(|(open, _)| *open != id);
+        remove_turn(&mut state.open, id);
         state.is_delivering = false;
+        state.vain_pauses = 0;
         if state.paused > 0 {
             self.changed.notify_one();
         }
@@ -289,7 +312,7 @@ impl Order for PublicOrder {
     /// does, or else the next delivery.
     fn end(&self, id: u64) {
         let mut state = self.state.lock();
-        state.open.retain(|(open, _)| *open != id);
+        remove_turn(&mut state.open, id);
         if state.paused > 0 {
             self.changed.notify_one();
         }
